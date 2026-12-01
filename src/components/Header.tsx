@@ -18,8 +18,8 @@ export function Header({
   const navItems: { id: WorkspaceSection; label: string }[] = [
     { id: 'guidance', label: 'Live Eyes' },
     { id: 'objects', label: 'Objects' },
-    { id: 'routes', label: 'Routes' },
-    { id: 'audio', label: 'Voice Guide' },
+    { id: 'routes', label: 'Memory & Maps' },
+    { id: 'audio', label: 'AI & Voice' },
   ];
 
   return (

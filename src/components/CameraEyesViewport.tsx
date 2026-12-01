@@ -146,6 +146,20 @@ export function CameraEyesViewport({
         ? 'bg-amber-950/92 text-amber-50 border-amber-400/70'
         : 'bg-stone-950/90 text-stone-50 border-emerald-400/50';
 
+  const pulsePerimeterStyle =
+    analysis?.urgencyLevel === 'danger'
+      ? 'border-red-400/60 shadow-[0_0_24px_rgba(248,113,113,0.28)]'
+      : analysis?.urgencyLevel === 'caution'
+        ? 'border-amber-400/65 shadow-[0_0_24px_rgba(251,191,36,0.25)]'
+        : 'border-emerald-400/55 shadow-[0_0_24px_rgba(52,211,153,0.22)]';
+
+  const pulseRippleBorder =
+    analysis?.urgencyLevel === 'danger'
+      ? 'border-red-400/55'
+      : analysis?.urgencyLevel === 'caution'
+        ? 'border-amber-400/55'
+        : 'border-emerald-400/50';
+
   const leftObstacles = analysis?.obstacles.filter((o) => o.zone === 'left') ?? [];
   const centerObstacles = analysis?.obstacles.filter((o) => o.zone === 'center') ?? [];
   const rightObstacles = analysis?.obstacles.filter((o) => o.zone === 'right') ?? [];
@@ -229,14 +243,25 @@ export function CameraEyesViewport({
         )}
       </div>
 
-      {/* Main Camera Viewport with Double-Tap Recalibration Gesture */}
-      <div
-        role="region"
-        aria-label="Camera eyes feed. Double tap anywhere on the camera image to recalibrate navigation precision."
-        onDoubleClick={handleDoubleClick}
-        onTouchEnd={handleTouchEnd}
-        className="relative aspect-[16/10] sm:aspect-[16/9] w-full overflow-hidden rounded-2xl border border-stone-300 bg-stone-950 select-none dark:border-white/15"
-      >
+      {/* Main Camera Viewport with Calming Active-Navigation Pulse & Double-Tap Recalibration Gesture */}
+      <div className="relative">
+        {isGuidanceActive && (
+          <div
+            aria-hidden="true"
+            className={`pointer-events-none absolute -inset-1 rounded-[18px] border-2 animate-nav-breath-frame motion-reduce:animate-none ${pulsePerimeterStyle}`}
+          />
+        )}
+        <div
+          role="region"
+          aria-label="Camera eyes feed. Double tap anywhere on the camera image to recalibrate navigation precision."
+          onDoubleClick={handleDoubleClick}
+          onTouchEnd={handleTouchEnd}
+          className={`relative aspect-[16/10] sm:aspect-[16/9] w-full overflow-hidden rounded-2xl border bg-stone-950 select-none transition-colors duration-300 ${
+            isGuidanceActive
+              ? 'border-amber-400/50 dark:border-amber-400/45'
+              : 'border-stone-300 dark:border-white/15'
+          }`}
+        >
         {/* Live Video Stream */}
         <video
           ref={videoRef}
@@ -305,21 +330,29 @@ export function CameraEyesViewport({
               </span>
             </div>
           ) : (
-            analysis && (
-              <div className="flex items-center gap-2.5 rounded-xl border border-white/20 bg-stone-950/80 px-4 py-2 text-white backdrop-blur-sm">
-                <DirectionIcon
-                  className={`h-5 w-5 shrink-0 ${
-                    analysis.urgencyLevel === 'danger'
-                      ? 'text-red-400'
-                      : analysis.urgencyLevel === 'caution'
-                        ? 'text-amber-400'
-                        : 'text-emerald-400'
-                  }`}
-                  aria-hidden="true"
-                />
-                <span className="font-display text-sm sm:text-base font-bold whitespace-nowrap">
-                  {directionMeta.label}
-                </span>
+            (analysis || isGuidanceActive) && (
+              <div className="relative flex items-center justify-center">
+                {isGuidanceActive && (
+                  <span
+                    aria-hidden="true"
+                    className={`pointer-events-none absolute inset-0 rounded-xl border-2 animate-nav-breath-ripple motion-reduce:hidden ${pulseRippleBorder}`}
+                  />
+                )}
+                <div className="relative flex items-center gap-2.5 rounded-xl border border-white/20 bg-stone-950/80 px-4 py-2 text-white backdrop-blur-sm">
+                  <DirectionIcon
+                    className={`h-5 w-5 shrink-0 ${
+                      analysis?.urgencyLevel === 'danger'
+                        ? 'text-red-400'
+                        : analysis?.urgencyLevel === 'caution'
+                          ? 'text-amber-400'
+                          : 'text-emerald-400'
+                    }`}
+                    aria-hidden="true"
+                  />
+                  <span className="font-display text-sm sm:text-base font-bold whitespace-nowrap">
+                    {analysis ? directionMeta.label : 'Guidance Active'}
+                  </span>
+                </div>
               </div>
             )
           )}
@@ -412,6 +445,7 @@ export function CameraEyesViewport({
               <Volume2 className="h-5 w-5" aria-hidden="true" />
             </button>
           </div>
+        </div>
         </div>
       </div>
 

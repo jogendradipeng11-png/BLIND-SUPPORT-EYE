@@ -27,8 +27,12 @@ export function analyzeFrameOffline(
     activeRoute?: SavedRoute | null;
     activeStepIndex?: number;
     headingDegrees?: number | null;
+    localModel?: 'local-corridor-sobel' | 'local-motion-hazard';
   } = {}
 ): VisionAnalysisResult {
+  const localModel = options.localModel ?? 'local-corridor-sobel';
+  const motionThreshold = localModel === 'local-motion-hazard' ? 12 : 18;
+  const edgeThreshold = localModel === 'local-motion-hazard' ? 26 : 30;
   const sampleW = 160;
   const sampleH = 90;
   const offscreen = document.createElement('canvas');
@@ -139,11 +143,11 @@ export function analyzeFrameOffline(
   const visibleObjects: VisibleObject[] = [];
 
   // Evaluate center corridor blockage
-  const centerBlocked = scoreCenter > 30 || yellowCounts.center > 28;
-  const leftBlocked = scoreLeft > 32 || yellowCounts.left > 35;
-  const rightBlocked = scoreRight > 32 || yellowCounts.right > 28;
+  const centerBlocked = scoreCenter > edgeThreshold || yellowCounts.center > 28;
+  const leftBlocked = scoreLeft > edgeThreshold + 2 || yellowCounts.left > 35;
+  const rightBlocked = scoreRight > edgeThreshold + 2 || yellowCounts.right > 28;
 
-  if (centerMotion > 18) {
+  if (centerMotion > motionThreshold) {
     obstacles.push({
       id: 'offline-motion-center',
       name: 'Moving object or pedestrian ahead',
@@ -309,7 +313,7 @@ export function analyzeFrameOffline(
   let urgencyLevel: UrgencyLevel = 'clear';
   let urgentAlert = 'Offline scan: center corridor appears clearest. Proceed straight carefully.';
 
-  if (centerMotion > 18) {
+  if (centerMotion > motionThreshold) {
     safestPathDirection = 'stop';
     urgencyLevel = 'danger';
     urgentAlert = 'Pause now. Movement detected directly ahead at 12 o\'clock.';
@@ -369,6 +373,7 @@ export function analyzeFrameOffline(
     visibleObjects,
     analyzedAt: Date.now(),
     source: 'offline-local',
+    modelUsed: localModel,
   };
 }
 

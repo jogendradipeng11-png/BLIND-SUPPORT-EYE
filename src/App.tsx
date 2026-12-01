@@ -4,6 +4,8 @@ import { CameraEyesViewport } from './components/CameraEyesViewport';
 import { GuidanceControlsBar } from './components/GuidanceControlsBar';
 import { SurroundingsPanel } from './components/SurroundingsPanel';
 import { MobileBottomBar } from './components/MobileBottomBar';
+import { HelpAssistModal } from './components/HelpAssistModal';
+import { PWAInstallButton } from './components/PWAInstallButton';
 import { audioEngine } from './lib/audioEngine';
 import { analyzeFrameOffline, resetOfflineMotionBaseline } from './lib/offlineVisionEngine';
 import {
@@ -11,11 +13,36 @@ import {
   loadSavedRoutes,
   persistSavedRoutes,
 } from './lib/offlineRoutes';
+import {
+  downloadOfflineMapRegion,
+  loadOfflineMapRegions,
+  persistOfflineMapRegions,
+  removeOfflineMapRegionCache,
+} from './lib/offlineMapStore';
+import {
+  detectSpokenLanguageSwitch,
+  findLanguageByCode,
+  getSpeechRecognitionLang,
+} from './lib/languages';
+import {
+  extractVisualSignature,
+  findBestLocalPlaceMatch,
+  inferEnvironmentType,
+  loadLocationMemories,
+  matchMemoryBySpokenQuery,
+  persistLocationMemories,
+} from './lib/locationMemory';
 import type {
   AudioSettings,
   CalibrationState,
   CameraSourceMode,
+  EnvironmentType,
   GuidanceLogEntry,
+  HelpAssistResult,
+  LensInspectionResult,
+  LocationMemoryRecord,
+  MapsGroundingResult,
+  OfflineMapRegion,
   SampleCameraScene,
   SavedRoute,
   VisionAnalysisResult,
@@ -65,12 +92,37 @@ export default function App() {
   );
   const [isGuidanceActive, setIsGuidanceActive] = useState(false);
   const [isScanning, setIsScanning] = useState(false);
+  const [isLensInspecting, setIsLensInspecting] = useState(false);
   const [isAsking, setIsAsking] = useState(false);
   const [destination, setDestination] = useState(SAMPLE_CAMERA_SCENES[0].suggestedDestination);
   const [analysis, setAnalysis] = useState<VisionAnalysisResult | null>(null);
+  const [lensResult, setLensResult] = useState<LensInspectionResult | null>(null);
   const [apiNotice, setApiNotice] = useState<string | null>(null);
 
-  // Saved offline routes
+  // Indoor & Outdoor Spatial Location Memory
+  const [memories, setMemories] = useState<LocationMemoryRecord[]>(() => loadLocationMemories());
+  const [activeMemoryId, setActiveMemoryId] = useState<string | null>(null);
+  const [isRecallingLocation, setIsRecallingLocation] = useState(false);
+  const [lastRecallSummary, setLastRecallSummary] = useState<string | null>(null);
+
+  // Google Maps Grounding & Download Offline Map regions
+  const [downloadedRegions, setDownloadedRegions] = useState<OfflineMapRegion[]>(() =>
+    loadOfflineMapRegions()
+  );
+  const [isDownloadingRegion, setIsDownloadingRegion] = useState(false);
+  const [downloadProgress, setDownloadProgress] = useState<{
+    completed: number;
+    total: number;
+  } | null>(null);
+  const [mapsGroundingResult, setMapsGroundingResult] = useState<MapsGroundingResult | null>(null);
+  const [isSearchingMaps, setIsSearchingMaps] = useState(false);
+
+  // Ask for Help modal state
+  const [isHelpModalOpen, setIsHelpModalOpen] = useState(false);
+  const [isHelpLoading, setIsHelpLoading] = useState(false);
+  const [helpResult, setHelpResult] = useState<HelpAssistResult | null>(null);
+
+  // Saved & Auto-Completed offline routes
   const [savedRoutes, setSavedRoutes] = useState<SavedRoute[]>(() => loadSavedRoutes());
   const [activeRouteId, setActiveRouteId] = useState<string | null>(
     () => loadSavedRoutes()[0]?.id ?? null
@@ -81,6 +133,8 @@ export default function App() {
   const [calibration, setCalibration] = useState<CalibrationState>({
     compassHeading: null,
     referenceBearing: SAMPLE_CAMERA_SCENES[0].defaultBearing,
+    gpsLatitude: null,
+    gpsLongitude: null,
     gpsAccuracyMeters: null,
     lastCalibratedAt: null,
     calibrationCount: 0,
@@ -88,15 +142,22 @@ export default function App() {
     precisionLabel: 'Standard',
   });
 
-  // Voice & Audio preferences
+  // Multilingual Jarvis Voice, Free/Local Models & Accessibility preferences
   const [audioSettings, setAudioSettings] = useState<AudioSettings>({
-    speechRate: 1.15,
+    languageCode: 'en-US',
+    speechRate: 1.12,
     autoScanIntervalSec: 5,
     spatialEarcons: true,
     hapticFeedback: true,
-    voiceEngine: 'device',
+    voiceEngine: 'gemini',
+    cloudVisionModel: 'gemini-4-hydrogen',
+    localVisionModel: 'local-corridor-sobel',
     announceAllObjectsOnScan: false,
+    autoRecordMemory: true,
+    trustedHelperPhone: '',
   });
+
+  const activeLanguage = findLanguageByCode(audioSettings.languageCode);
 
   // Voice command recognition state
   const [isListening, setIsListening] = useState(false);
@@ -118,7 +179,11 @@ export default function App() {
   const lastSpokenAlertRef = useRef('');
 
   const appendLog = useCallback(
-    (type: GuidanceLogEntry['type'], text: string, urgency?: VisionAnalysisResult['urgencyLevel']) => {
+    (
+      type: GuidanceLogEntry['type'],
+      text: string,
+      urgency?: VisionAnalysisResult['urgencyLevel']
+    ) => {
       setLogs((prev) => [
         {
           id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
@@ -134,7 +199,16 @@ export default function App() {
   );
 
   const speakMessage = useCallback(
-    (text: string, options?: { urgent?: boolean; logType?: GuidanceLogEntry['type']; urgency?: VisionAnalysisResult['urgencyLevel'] }) => {
+    (
+      text: string,
+      options?: {
+        urgent?: boolean;
+        logType?: GuidanceLogEntry['type'];
+        urgency?: VisionAnalysisResult['urgencyLevel'];
+        overrideLangCode?: string;
+        overrideLanguageName?: string;
+      }
+    ) => {
       const urgent = options?.urgent ?? false;
       if (urgent) {
         setAssertiveAnnouncement(text);
@@ -148,11 +222,35 @@ export default function App() {
       void audioEngine.speak(text, {
         priority: urgent ? 'urgent' : 'normal',
         rate: audioSettings.speechRate,
+        langCode: options?.overrideLangCode ?? activeLanguage.code,
+        languageName: options?.overrideLanguageName ?? activeLanguage.name,
         useGeminiTts: audioSettings.voiceEngine === 'gemini',
         offlineMode,
       });
     },
-    [appendLog, audioSettings.speechRate, audioSettings.voiceEngine, offlineMode]
+    [
+      activeLanguage.code,
+      activeLanguage.name,
+      appendLog,
+      audioSettings.speechRate,
+      audioSettings.voiceEngine,
+      offlineMode,
+    ]
+  );
+
+  // Switch spoken/listening language cleanly with spoken Jarvis confirmation
+  const handleSelectLanguage = useCallback(
+    (langCode: string) => {
+      const target = findLanguageByCode(langCode);
+      setAudioSettings((prev) => ({ ...prev, languageCode: target.code }));
+      speakMessage(target.jarvisGreeting, {
+        urgent: false,
+        logType: 'system',
+        overrideLangCode: target.code,
+        overrideLanguageName: target.name,
+      });
+    },
+    [speakMessage]
   );
 
   // Sync Tailwind v4 dark mode class on <html>
@@ -165,18 +263,20 @@ export default function App() {
     }
   }, [isDarkTheme]);
 
-  // Listen for OS/Browser online & offline transitions so connectivity never breaks guidance
+  // Listen for OS/Browser online & offline transitions
   useEffect(() => {
     const handleOffline = () => {
       setOfflineMode(true);
       audioEngine.playModeToggleTone(true, audioSettings.spatialEarcons);
       speakMessage(
-        'Network connection lost. Offline Mode enabled automatically. Local obstacle detection and saved routes remain active.',
+        'Network connection lost. Offline Mode enabled automatically. Local obstacle detection, location memory, downloaded offline maps, and saved routes remain active.',
         { urgent: true, logType: 'system' }
       );
     };
     const handleOnline = () => {
-      setPoliteAnnouncement('Internet connection restored. You may switch back to Online Mode whenever ready.');
+      setPoliteAnnouncement(
+        'Internet connection restored. You may switch back to Online Mode whenever ready.'
+      );
     };
     window.addEventListener('offline', handleOffline);
     window.addEventListener('online', handleOnline);
@@ -185,6 +285,24 @@ export default function App() {
       window.removeEventListener('online', handleOnline);
     };
   }, [audioSettings.spatialEarcons, speakMessage]);
+
+  const requestGpsFix = useCallback(() => {
+    if (typeof navigator === 'undefined' || !('geolocation' in navigator)) return;
+    navigator.geolocation.getCurrentPosition(
+      (pos) => {
+        setCalibration((prev) => ({
+          ...prev,
+          gpsLatitude: pos.coords.latitude,
+          gpsLongitude: pos.coords.longitude,
+          gpsAccuracyMeters: pos.coords.accuracy,
+        }));
+      },
+      () => {
+        // Ignore silent background GPS errors
+      },
+      { enableHighAccuracy: true, timeout: 4000, maximumAge: 15000 }
+    );
+  }, []);
 
   // Listen for live compass heading on mobile devices
   useEffect(() => {
@@ -265,7 +383,7 @@ export default function App() {
     [facingMode, speakMessage, stopLiveCamera]
   );
 
-  // Capture current visible camera/image frame onto offscreen canvas for both Online Gemini & Offline Local CV
+  // Capture current visible camera/image frame onto offscreen canvas
   const captureCurrentFrame = useCallback((): {
     canvas: HTMLCanvasElement;
     dataUrl: string;
@@ -302,13 +420,276 @@ export default function App() {
     return null;
   }, [cameraMode]);
 
-  // Core spatial scan handler (Online Gemini Vision OR 100% Offline Local Canvas Vision)
+  // Record a new or updated Indoor/Outdoor Location Memory snapshot
+  const handleRecordCurrentPlace = useCallback(
+    (name: string, env: EnvironmentType, customNotes: string, silent = false) => {
+      const frame = captureCurrentFrame();
+      const visual = frame
+        ? extractVisualSignature(frame.canvas)
+        : { signature: [], thumbnailDataUrl: '' };
+
+      const recognizedObjects = analysis
+        ? analysis.visibleObjects.slice(0, 8).map((o) => `${o.name} (${o.clockPosition})`)
+        : [];
+
+      const now = Date.now();
+      const existing = memories.find(
+        (m) => m.name.toLowerCase() === name.trim().toLowerCase()
+      );
+
+      let updated: LocationMemoryRecord[];
+      let savedRecord: LocationMemoryRecord;
+
+      if (existing) {
+        savedRecord = {
+          ...existing,
+          environment: env,
+          sceneSummary: analysis?.sceneSummary || existing.sceneSummary,
+          recognizedObjects:
+            recognizedObjects.length > 0 ? recognizedObjects : existing.recognizedObjects,
+          navigationNotes:
+            customNotes || analysis?.directionalTurnCue || analysis?.safestPathInstruction || existing.navigationNotes,
+          headingDegrees: calibration.compassHeading ?? calibration.referenceBearing,
+          latitude: calibration.gpsLatitude ?? existing.latitude,
+          longitude: calibration.gpsLongitude ?? existing.longitude,
+          visualSignature:
+            visual.signature.length > 0 ? visual.signature : existing.visualSignature,
+          thumbnailDataUrl: visual.thumbnailDataUrl || existing.thumbnailDataUrl,
+          visitCount: existing.visitCount + 1,
+          lastVisitedAt: now,
+        };
+        updated = [savedRecord, ...memories.filter((m) => m.id !== existing.id)];
+      } else {
+        savedRecord = {
+          id: `mem-${now}`,
+          name: name.trim(),
+          environment: env,
+          sceneSummary:
+            analysis?.sceneSummary ||
+            `Recorded ${env} location at heading ${calibration.compassHeading ?? calibration.referenceBearing} degrees.`,
+          recognizedObjects,
+          navigationNotes:
+            customNotes ||
+            analysis?.directionalTurnCue ||
+            analysis?.safestPathInstruction ||
+            'Walk carefully and scan ahead for turn cues.',
+          headingDegrees: calibration.compassHeading ?? calibration.referenceBearing,
+          latitude: calibration.gpsLatitude,
+          longitude: calibration.gpsLongitude,
+          visualSignature: visual.signature,
+          thumbnailDataUrl: visual.thumbnailDataUrl,
+          visitCount: 1,
+          createdAt: now,
+          lastVisitedAt: now,
+          autoRecorded: silent,
+        };
+        updated = [savedRecord, ...memories];
+      }
+
+      setMemories(updated);
+      persistLocationMemories(updated);
+      setActiveMemoryId(savedRecord.id);
+
+      if (!silent) {
+        audioEngine.playRecalibrationChime(audioSettings);
+        speakMessage(
+          `Saved ${savedRecord.name} (${savedRecord.environment}) to your location memory. Next time you return here, ClearWay will recognize where you are standing automatically.`,
+          { urgent: false, logType: 'route' }
+        );
+      }
+    },
+    [
+      analysis,
+      audioSettings,
+      calibration.compassHeading,
+      calibration.gpsLatitude,
+      calibration.gpsLongitude,
+      calibration.referenceBearing,
+      captureCurrentFrame,
+      memories,
+      speakMessage,
+    ]
+  );
+
+  // Recall "Where Am I Standing Right Now?" using real-time camera + GPS + Saved Location Memory
+  const handleRecallWhereAmI = useCallback(async () => {
+    const frame = captureCurrentFrame();
+    setIsRecallingLocation(true);
+    setApiNotice(null);
+    requestGpsFix();
+
+    try {
+      // First check instant local visual + GPS memory matcher (works 100% offline indoors & outdoors!)
+      const localMatch = findBestLocalPlaceMatch(frame?.canvas ?? null, memories, {
+        lat: calibration.gpsLatitude,
+        lng: calibration.gpsLongitude,
+      });
+
+      if (offlineMode || !frame) {
+        if (localMatch) {
+          const rec = localMatch.record;
+          setActiveMemoryId(rec.id);
+          const updated = memories.map((m) =>
+            m.id === rec.id
+              ? { ...m, visitCount: m.visitCount + 1, lastVisitedAt: Date.now() }
+              : m
+          );
+          setMemories(updated);
+          persistLocationMemories(updated);
+
+          const summary = `You are standing at ${rec.name} (${rec.environment}, ${localMatch.confidence}% match). ${rec.sceneSummary} Guidance: ${rec.navigationNotes}`;
+          setLastRecallSummary(summary);
+          speakMessage(summary, { urgent: true, logType: 'route' });
+        } else {
+          const summary =
+            'Offline Location Check: This spot does not match a previously recorded place yet. Say "Save this place as" followed by a room or landmark name to remember it.';
+          setLastRecallSummary(summary);
+          speakMessage(summary, { urgent: true, logType: 'route' });
+        }
+        return;
+      }
+
+      // Online: Use free Gemini Vision (/api/memory/match) comparing live camera against all saved indoor/outdoor places in user's chosen language!
+      const compactPlaces = memories.slice(0, 15).map((m) => ({
+        id: m.id,
+        name: m.name,
+        environment: m.environment,
+        sceneSummary: m.sceneSummary,
+        recognizedObjects: m.recognizedObjects,
+        navigationNotes: m.navigationNotes,
+        headingDegrees: m.headingDegrees,
+      }));
+
+      const res = await fetch('/api/memory/match', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          imageBase64: frame.dataUrl,
+          mimeType: 'image/jpeg',
+          savedPlaces: compactPlaces,
+          headingDegrees: calibration.compassHeading ?? calibration.referenceBearing,
+          latitude: calibration.gpsLatitude,
+          longitude: calibration.gpsLongitude,
+          destination,
+          model: audioSettings.cloudVisionModel,
+          language: activeLanguage.name,
+        }),
+      });
+
+      if (!res.ok) {
+        const errPayload = (await res.json().catch(() => ({}))) as { error?: string };
+        throw new Error(errPayload.error || `Memory recall error ${res.status}`);
+      }
+
+      const data = (await res.json()) as {
+        matchedPlaceId: string;
+        matchedPlaceName: string;
+        confidencePercent: number;
+        standingPositionSpoken: string;
+        nextTurnGuidance: string;
+      };
+
+      if (data.matchedPlaceId) {
+        const matched = memories.find((m) => m.id === data.matchedPlaceId);
+        if (matched) {
+          setActiveMemoryId(matched.id);
+          const updated = memories.map((m) =>
+            m.id === matched.id
+              ? { ...m, visitCount: m.visitCount + 1, lastVisitedAt: Date.now() }
+              : m
+          );
+          setMemories(updated);
+          persistLocationMemories(updated);
+        }
+      }
+
+      const spokenFull = `${data.standingPositionSpoken} ${data.nextTurnGuidance}`;
+      setLastRecallSummary(spokenFull);
+      speakMessage(spokenFull, { urgent: false, logType: 'route' });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unable to recall location right now.';
+      setApiNotice(msg);
+      const localMatch = findBestLocalPlaceMatch(frame?.canvas ?? null, memories, {
+        lat: calibration.gpsLatitude,
+        lng: calibration.gpsLongitude,
+      });
+      if (localMatch) {
+        const rec = localMatch.record;
+        setActiveMemoryId(rec.id);
+        const fallbackSummary = `Cloud AI is temporarily busy. Using local memory match: ${rec.name} (${rec.environment}, ${localMatch.confidence}% match). ${rec.navigationNotes}`;
+        setLastRecallSummary(fallbackSummary);
+        speakMessage(fallbackSummary, { urgent: true, logType: 'route' });
+      } else {
+        speakMessage(msg, { urgent: true, logType: 'system' });
+      }
+    } finally {
+      setIsRecallingLocation(false);
+    }
+  }, [
+    activeLanguage.name,
+    audioSettings.cloudVisionModel,
+    calibration.compassHeading,
+    calibration.gpsLatitude,
+    calibration.gpsLongitude,
+    calibration.referenceBearing,
+    captureCurrentFrame,
+    destination,
+    memories,
+    offlineMode,
+    requestGpsFix,
+    speakMessage,
+  ]);
+
+  // Open a specific saved place record and immediately guide the user from that memory
+  const handleOpenAndGuideMemory = useCallback(
+    (record: LocationMemoryRecord) => {
+      setActiveMemoryId(record.id);
+      setDestination(record.name);
+      const updated = memories.map((m) =>
+        m.id === record.id
+          ? { ...m, visitCount: m.visitCount + 1, lastVisitedAt: Date.now() }
+          : m
+      );
+      setMemories(updated);
+      persistLocationMemories(updated);
+
+      const objectsText =
+        record.recognizedObjects.length > 0
+          ? ` Remembered objects: ${record.recognizedObjects.slice(0, 4).join(', ')}.`
+          : '';
+      const guideText = `Opened saved ${record.environment} location: ${record.name}. ${record.sceneSummary}${objectsText} Direction: ${record.navigationNotes}`;
+      setLastRecallSummary(guideText);
+      speakMessage(guideText, { urgent: false, logType: 'route' });
+    },
+    [memories, speakMessage]
+  );
+
+  const handleDeleteMemory = useCallback(
+    (id: string) => {
+      const target = memories.find((m) => m.id === id);
+      const updated = memories.filter((m) => m.id !== id);
+      setMemories(updated);
+      persistLocationMemories(updated);
+      if (activeMemoryId === id) setActiveMemoryId(null);
+      if (target) {
+        speakMessage(`Deleted ${target.name} from saved location memory.`, {
+          urgent: true,
+          logType: 'system',
+        });
+      }
+    },
+    [activeMemoryId, memories, speakMessage]
+  );
+
+  // Core spatial scan handler (Online Free Gemini Vision OR Offline Local Vision)
   const runSpatialScan = useCallback(
-    async (options: {
-      recalibrated?: boolean;
-      manualTrigger?: boolean;
-      forceOffline?: boolean;
-    } = {}) => {
+    async (
+      options: {
+        recalibrated?: boolean;
+        manualTrigger?: boolean;
+        forceOffline?: boolean;
+      } = {}
+    ) => {
       if (scanningLockRef.current) return;
       const frame = captureCurrentFrame();
       if (!frame) {
@@ -336,8 +717,24 @@ export default function App() {
             activeRoute,
             activeStepIndex,
             headingDegrees: calibration.compassHeading ?? calibration.referenceBearing,
+            localModel: audioSettings.localVisionModel,
           });
+          // Offline automatic memory match check
+          const localMatch = findBestLocalPlaceMatch(frame.canvas, memories, {
+            lat: calibration.gpsLatitude,
+            lng: calibration.gpsLongitude,
+          });
+          if (localMatch) {
+            result.matchedMemoryName = localMatch.record.name;
+            setActiveMemoryId(localMatch.record.id);
+          }
         } else {
+          const compactMemory = memories.slice(0, 10).map((m) => ({
+            name: m.name,
+            environment: m.environment,
+            objects: m.recognizedObjects.slice(0, 4),
+          }));
+
           const res = await fetch('/api/vision/analyze', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
@@ -347,6 +744,9 @@ export default function App() {
               destination,
               headingDegrees: calibration.compassHeading ?? calibration.referenceBearing,
               recalibrated: Boolean(options.recalibrated),
+              model: audioSettings.cloudVisionModel,
+              language: activeLanguage.name,
+              savedPlacesSummary: compactMemory,
             }),
           });
 
@@ -359,7 +759,60 @@ export default function App() {
 
         setAnalysis(result);
 
-        // Fire immediate directional stereo spatial earcon based on highest-severity obstacle
+        // Automatically record newly visited spot to spatial location memory when enabled!
+        if (audioSettings.autoRecordMemory && options.manualTrigger) {
+          const matchedName = result.matchedMemoryName?.trim();
+          if (matchedName) {
+            const matchedRec = memories.find(
+              (m) => m.name.toLowerCase() === matchedName.toLowerCase()
+            );
+            if (matchedRec) {
+              setActiveMemoryId(matchedRec.id);
+              const updated = memories.map((m) =>
+                m.id === matchedRec.id
+                  ? { ...m, visitCount: m.visitCount + 1, lastVisitedAt: Date.now() }
+                  : m
+              );
+              setMemories(updated);
+              persistLocationMemories(updated);
+            }
+          } else {
+            // Auto-save continuous visit spot snapshot quietly
+            const visual = extractVisualSignature(frame.canvas);
+            const autoLabel =
+              destination.trim()
+                ? `${result.environmentType === 'indoor' ? 'Indoor' : 'Outdoor'} near ${destination.trim().slice(0, 28)}`
+                : `${result.environmentType === 'indoor' ? 'Indoor Spot' : 'Outdoor Spot'} (${new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })})`;
+
+            const autoRec: LocationMemoryRecord = {
+              id: `auto-mem-${Date.now()}`,
+              name: autoLabel,
+              environment: result.environmentType ?? inferEnvironmentType(result.sceneSummary),
+              sceneSummary: result.sceneSummary,
+              recognizedObjects: result.visibleObjects
+                .slice(0, 6)
+                .map((o) => `${o.name} (${o.clockPosition})`),
+              navigationNotes: result.directionalTurnCue || result.safestPathInstruction,
+              headingDegrees: calibration.compassHeading ?? calibration.referenceBearing,
+              latitude: calibration.gpsLatitude,
+              longitude: calibration.gpsLongitude,
+              visualSignature: visual.signature,
+              thumbnailDataUrl: visual.thumbnailDataUrl,
+              visitCount: 1,
+              createdAt: Date.now(),
+              lastVisitedAt: Date.now(),
+              autoRecorded: true,
+            };
+            const updated = [
+              autoRec,
+              ...memories.filter((m) => m.name !== autoLabel),
+            ].slice(0, 35);
+            setMemories(updated);
+            persistLocationMemories(updated);
+            setActiveMemoryId(autoRec.id);
+          }
+        }
+
         const primaryHazard =
           result.obstacles.find((o) => o.severity === 'high') || result.obstacles[0];
 
@@ -373,30 +826,47 @@ export default function App() {
           audioEngine.playClearPathChime(audioSettings.spatialEarcons);
         }
 
-        // Compose spoken output: always lead with fast urgent adjustment alert
         let spoken = result.urgentAlert;
         if (options.manualTrigger) {
-          spoken = `${result.urgentAlert} ${result.safestPathInstruction}`;
+          const turnPart = result.directionalTurnCue ? ` ${result.directionalTurnCue}` : '';
+          const matchPart = result.matchedMemoryName
+            ? ` Recognized saved location: ${result.matchedMemoryName}.`
+            : '';
+          spoken = `${result.urgentAlert}${turnPart}${matchPart} ${result.safestPathInstruction}`;
           if (audioSettings.announceAllObjectsOnScan && result.visibleObjects.length > 0) {
             const objSnippet = result.visibleObjects
               .slice(0, 5)
-              .map((o) => `${o.name} at ${o.clockPosition}`)
+              .map((o) => `${o.name} (${o.clockPosition})`)
               .join(', ');
-            spoken += ` Visible nearby: ${objSnippet}.`;
+            spoken += ` ${objSnippet}.`;
           }
         }
 
+        const isHazard = result.urgencyLevel !== 'clear';
         speakMessage(spoken, {
-          urgent: result.urgencyLevel !== 'clear' || Boolean(options.manualTrigger),
+          urgent: isHazard,
           logType: 'alert',
           urgency: result.urgencyLevel,
         });
       } catch (err) {
         const message = err instanceof Error ? err.message : 'Unable to reach vision service.';
         setApiNotice(message);
+        const localFallback = analyzeFrameOffline(frame.canvas, {
+          destination,
+          activeRoute,
+          activeStepIndex,
+          headingDegrees: calibration.compassHeading ?? calibration.referenceBearing,
+          localModel: audioSettings.localVisionModel,
+        });
+        setAnalysis(localFallback);
+        const primaryHazard =
+          localFallback.obstacles.find((o) => o.severity === 'high') || localFallback.obstacles[0];
+        if (primaryHazard) {
+          audioEngine.playObstacleEarcon(primaryHazard.zone, primaryHazard.severity, audioSettings);
+        }
         speakMessage(
-          `${message} You can toggle Offline Mode for continuous on-device obstacle guidance.`,
-          { urgent: true, logType: 'system' }
+          `Cloud AI is busy. Local on-device camera scan: ${localFallback.urgentAlert} ${localFallback.safestPathInstruction}`,
+          { urgent: true, logType: 'alert', urgency: localFallback.urgencyLevel }
         );
       } finally {
         scanningLockRef.current = false;
@@ -404,9 +874,139 @@ export default function App() {
       }
     },
     [
+      activeLanguage.name,
       activeRouteId,
       activeStepIndex,
       audioSettings,
+      calibration.compassHeading,
+      calibration.gpsLatitude,
+      calibration.gpsLongitude,
+      calibration.referenceBearing,
+      captureCurrentFrame,
+      destination,
+      memories,
+      offlineMode,
+      savedRoutes,
+      speakMessage,
+    ]
+  );
+
+  // Real Google Lens-Style Live Visual Inspection & Verbatim Sign/Text Reader
+  const handleLensInspect = useCallback(
+    async (customFocus?: string) => {
+      const frame = captureCurrentFrame();
+      if (!frame) {
+        speakMessage('Camera feed is not ready for Lens inspection yet.', { urgent: true });
+        return;
+      }
+
+      setIsLensInspecting(true);
+      setApiNotice(null);
+      setActiveSection('guidance');
+
+      try {
+        if (offlineMode) {
+          const local = analyzeFrameOffline(frame.canvas, {
+            destination,
+            activeRoute: savedRoutes.find((r) => r.id === activeRouteId) ?? null,
+            activeStepIndex,
+            headingDegrees: calibration.compassHeading ?? calibration.referenceBearing,
+            localModel: audioSettings.localVisionModel,
+          });
+          setAnalysis(local);
+          const localLens: LensInspectionResult = {
+            headline: 'Offline Local Visual Inspection',
+            spokenGuide: `${local.urgentAlert} ${local.sceneSummary}`,
+            detectedText: [],
+            identifiedEntities: local.visibleObjects.map((o) => ({
+              label: o.name,
+              category: `${o.heightLevel} level`,
+              clockPosition: o.clockPosition,
+              detail: o.spatialNote,
+            })),
+            safetyInstruction: local.safestPathInstruction,
+            inspectedAt: Date.now(),
+            modelUsed: audioSettings.localVisionModel,
+          };
+          setLensResult(localLens);
+          speakMessage(
+            `Offline Lens check: ${localLens.spokenGuide} ${localLens.safetyInstruction}`,
+            { urgent: true, logType: 'lens' }
+          );
+          return;
+        }
+
+        const res = await fetch('/api/lens/inspect', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            imageBase64: frame.dataUrl,
+            mimeType: 'image/jpeg',
+            focusPrompt:
+              customFocus ||
+              'Read all signs, storefronts, warning markers, street labels, and identify every key landmark and object clearly.',
+            model: audioSettings.cloudVisionModel,
+            language: activeLanguage.name,
+          }),
+        });
+
+        if (!res.ok) {
+          const errPayload = (await res.json().catch(() => ({}))) as { error?: string };
+          throw new Error(errPayload.error || `Lens error ${res.status}`);
+        }
+
+        const data = (await res.json()) as LensInspectionResult;
+        setLensResult(data);
+
+        const textLine =
+          data.detectedText.length > 0
+            ? ` ${data.detectedText.slice(0, 4).join(', ')}.`
+            : '';
+
+        speakMessage(`${data.headline}. ${data.spokenGuide}${textLine} ${data.safetyInstruction}`, {
+          urgent: false,
+          logType: 'lens',
+        });
+      } catch (err) {
+        const message = err instanceof Error ? err.message : 'Lens inspection failed.';
+        setApiNotice(message);
+        const local = analyzeFrameOffline(frame.canvas, {
+          destination,
+          activeRoute: savedRoutes.find((r) => r.id === activeRouteId) ?? null,
+          activeStepIndex,
+          headingDegrees: calibration.compassHeading ?? calibration.referenceBearing,
+          localModel: audioSettings.localVisionModel,
+        });
+        setAnalysis(local);
+        const localLens: LensInspectionResult = {
+          headline: 'Local On-Device Visual Fallback',
+          spokenGuide: `${local.urgentAlert} ${local.sceneSummary}`,
+          detectedText: [],
+          identifiedEntities: local.visibleObjects.map((o) => ({
+            label: o.name,
+            category: `${o.heightLevel} level`,
+            clockPosition: o.clockPosition,
+            detail: o.spatialNote,
+          })),
+          safetyInstruction: local.safestPathInstruction,
+          inspectedAt: Date.now(),
+          modelUsed: audioSettings.localVisionModel,
+        };
+        setLensResult(localLens);
+        speakMessage(
+          `Cloud Lens is temporarily busy. Local visual check: ${localLens.spokenGuide}`,
+          { urgent: true, logType: 'lens' }
+        );
+      } finally {
+        setIsLensInspecting(false);
+      }
+    },
+    [
+      activeLanguage.name,
+      activeRouteId,
+      activeStepIndex,
+      audioSettings.cloudVisionModel,
+      audioSettings.localVisionModel,
       calibration.compassHeading,
       calibration.referenceBearing,
       captureCurrentFrame,
@@ -416,6 +1016,366 @@ export default function App() {
       speakMessage,
     ]
   );
+
+  // Google Maps Grounding live search via gemini-4-hydrogen
+  const handleSearchMapsGrounding = useCallback(
+    async (query: string, lat?: number, lng?: number) => {
+      if (offlineMode) {
+        speakMessage(
+          'Offline Mode is active. Switch online for live Google Maps updates, or select one of your downloaded offline map regions.',
+          { urgent: true, logType: 'maps' }
+        );
+        return;
+      }
+
+      setIsSearchingMaps(true);
+      setApiNotice(null);
+
+      try {
+        const res = await fetch('/api/maps/grounding', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            query,
+            latitude: lat ?? calibration.gpsLatitude ?? undefined,
+            longitude: lng ?? calibration.gpsLongitude ?? undefined,
+            language: activeLanguage.name,
+          }),
+        });
+
+        if (!res.ok) {
+          const errPayload = (await res.json().catch(() => ({}))) as { error?: string };
+          throw new Error(errPayload.error || `Maps search failed (${res.status})`);
+        }
+
+        const data = (await res.json()) as {
+          answerText: string;
+          places: MapsGroundingResult['places'];
+          groundedAt: number;
+        };
+
+        const result: MapsGroundingResult = {
+          query,
+          answerText: data.answerText,
+          places: data.places || [],
+          groundedAt: data.groundedAt,
+        };
+        setMapsGroundingResult(result);
+
+        const conciseSpoken = result.answerText.replace(/[*#`]/g, '').slice(0, 420);
+        speakMessage(conciseSpoken, { urgent: false, logType: 'maps' });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Google Maps search failed.';
+        setApiNotice(msg);
+        speakMessage(msg, { urgent: true, logType: 'system' });
+      } finally {
+        setIsSearchingMaps(false);
+      }
+    },
+    [
+      activeLanguage.name,
+      calibration.gpsLatitude,
+      calibration.gpsLongitude,
+      offlineMode,
+      speakMessage,
+    ]
+  );
+
+  // Download Offline Map region
+  const handleDownloadOfflineRegion = useCallback(
+    async (params: { name: string; lat: number; lng: number; radiusKm: number }) => {
+      setIsDownloadingRegion(true);
+      setDownloadProgress({ completed: 0, total: 1 });
+      speakMessage(
+        `Downloading offline map for ${params.name}, ${params.radiusKm} kilometer radius. Please wait a moment.`,
+        { urgent: true, logType: 'maps' }
+      );
+
+      let landmarkSummary = `Offline tiles saved for ${params.name} (${params.radiusKm} km radius).`;
+      let groundedPlaces: OfflineMapRegion['groundedPlaces'] = [];
+
+      if (!offlineMode) {
+        try {
+          const res = await fetch('/api/maps/grounding', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              query: `List key pedestrian landmarks, transit stations, open pharmacies, and safe crossing corridors around ${params.name} for offline blind navigation.`,
+              latitude: params.lat,
+              longitude: params.lng,
+              language: activeLanguage.name,
+            }),
+          });
+          if (res.ok) {
+            const gData = (await res.json()) as {
+              answerText?: string;
+              places?: OfflineMapRegion['groundedPlaces'];
+            };
+            if (gData.answerText) {
+              landmarkSummary = gData.answerText.replace(/[*#`]/g, '').slice(0, 450);
+            }
+            if (Array.isArray(gData.places)) {
+              groundedPlaces = gData.places;
+            }
+          }
+        } catch {
+          // Proceed with tile download
+        }
+      }
+
+      try {
+        const region = await downloadOfflineMapRegion(
+          {
+            name: params.name,
+            centerLat: params.lat,
+            centerLng: params.lng,
+            radiusKm: params.radiusKm,
+            landmarkSummary,
+            groundedPlaces,
+          },
+          (completed, total) => setDownloadProgress({ completed, total })
+        );
+
+        const updated = [region, ...downloadedRegions.filter((r) => r.name !== region.name)];
+        setDownloadedRegions(updated);
+        persistOfflineMapRegions(updated);
+
+        speakMessage(
+          `Offline map for ${region.name} downloaded successfully. ${region.cachedTileCount} map tiles and ${region.groundedPlaces.length} verified landmarks are saved locally.`,
+          { urgent: false, logType: 'maps' }
+        );
+      } catch {
+        speakMessage('Failed to download offline map region. Please try again.', {
+          urgent: true,
+          logType: 'system',
+        });
+      } finally {
+        setIsDownloadingRegion(false);
+        setDownloadProgress(null);
+      }
+    },
+    [activeLanguage.name, downloadedRegions, offlineMode, speakMessage]
+  );
+
+  const handleDeleteOfflineRegion = useCallback(
+    async (region: OfflineMapRegion) => {
+      await removeOfflineMapRegionCache(region);
+      const updated = downloadedRegions.filter((r) => r.id !== region.id);
+      setDownloadedRegions(updated);
+      persistOfflineMapRegions(updated);
+      speakMessage(`Removed offline map region ${region.name} from local storage.`, {
+        urgent: true,
+        logType: 'maps',
+      });
+    },
+    [downloadedRegions, speakMessage]
+  );
+
+  const handleSelectRegionForOfflineUse = useCallback(
+    (region: OfflineMapRegion) => {
+      setMapsGroundingResult({
+        query: `Offline saved region: ${region.name}`,
+        answerText: region.landmarkSummary,
+        places: region.groundedPlaces,
+        groundedAt: region.downloadedAt,
+      });
+      speakMessage(
+        `Loaded offline map ${region.name}, ${region.radiusKm} kilometer radius. ${region.landmarkSummary.slice(0, 220)}`,
+        { urgent: true, logType: 'maps' }
+      );
+    },
+    [speakMessage]
+  );
+
+  // Always Auto-Save Complete Routes when finished!
+  const handleCompleteRouteAndAutoSave = useCallback(() => {
+    const existing = savedRoutes.find((r) => r.id === activeRouteId);
+    const bearing = calibration.compassHeading ?? calibration.referenceBearing;
+    const now = Date.now();
+
+    let updatedRoutes: SavedRoute[];
+    let completedTitle: string;
+
+    if (existing) {
+      completedTitle = existing.name;
+      updatedRoutes = savedRoutes.map((r) =>
+        r.id === existing.id
+          ? {
+              ...r,
+              cachedOffline: true,
+              autoSaved: true,
+              completedCount: (r.completedCount ?? 0) + 1,
+              lastCompletedAt: now,
+            }
+          : r
+      );
+    } else {
+      const destLabel = destination.trim() || 'Completed Walking Route';
+      completedTitle = `Completed Route to ${destLabel}`;
+      const autoRoute: SavedRoute = {
+        id: `auto-route-${now}`,
+        name: completedTitle,
+        destination: destLabel,
+        totalDistanceText: 'Saved Path',
+        estimatedMinutes: 3,
+        cachedOffline: true,
+        autoSaved: true,
+        completedCount: 1,
+        lastCompletedAt: now,
+        steps: [
+          {
+            id: `auto-step-${now}-1`,
+            instruction: `Follow saved heading ${bearing} degrees along your completed safe corridor toward ${destLabel}.`,
+            distanceMeters: 25,
+            targetBearing: bearing,
+            landmarkCue:
+              analysis?.sceneSummary || 'Use live camera eyes for curb and entrance confirmation.',
+          },
+          {
+            id: `auto-step-${now}-2`,
+            instruction: `Arrive at ${destLabel} and confirm threshold with camera eyes.`,
+            distanceMeters: 10,
+            targetBearing: bearing,
+            landmarkCue: analysis?.destinationProgress || 'Destination reached.',
+          },
+        ],
+      };
+      updatedRoutes = [autoRoute, ...savedRoutes];
+      setActiveRouteId(autoRoute.id);
+    }
+
+    setSavedRoutes(updatedRoutes);
+    persistSavedRoutes(updatedRoutes);
+    setActiveStepIndex(0);
+
+    // Also automatically record the arrival destination into Location Memory!
+    if (destination.trim()) {
+      handleRecordCurrentPlace(
+        destination.trim(),
+        analysis?.environmentType ?? inferEnvironmentType(destination),
+        analysis?.directionalTurnCue || analysis?.safestPathInstruction || '',
+        true
+      );
+    }
+
+    audioEngine.playRecalibrationChime(audioSettings);
+    speakMessage(
+      `Route complete! ${completedTitle} has been automatically saved to your offline routes and location memory.`,
+      { urgent: false, logType: 'route' }
+    );
+  }, [
+    activeRouteId,
+    analysis?.destinationProgress,
+    analysis?.directionalTurnCue,
+    analysis?.environmentType,
+    analysis?.safestPathInstruction,
+    analysis?.sceneSummary,
+    audioSettings,
+    calibration.compassHeading,
+    calibration.referenceBearing,
+    destination,
+    handleRecordCurrentPlace,
+    savedRoutes,
+    speakMessage,
+  ]);
+
+  // Ask for Help Safety & Orientation Support
+  const handleAskForHelp = useCallback(async () => {
+    setIsHelpModalOpen(true);
+    setIsHelpLoading(true);
+    audioEngine.stopSpeech();
+    audioEngine.triggerHaptic([80, 60, 80], audioSettings.hapticFeedback);
+    requestGpsFix();
+
+    const frame = captureCurrentFrame();
+
+    try {
+      if (offlineMode || !frame) {
+        const local = frame
+          ? analyzeFrameOffline(frame.canvas, {
+              destination,
+              activeRoute: savedRoutes.find((r) => r.id === activeRouteId) ?? null,
+              activeStepIndex,
+              headingDegrees: calibration.compassHeading ?? calibration.referenceBearing,
+              localModel: audioSettings.localVisionModel,
+            })
+          : null;
+
+        const offlineHelp: HelpAssistResult = {
+          immediateSafetyAction: 'Pause where you are and keep your cane or hand near a solid wall or curb edge.',
+          reassuranceSpoken: local
+            ? `You are in Offline Help Mode. ${local.urgentAlert} ${local.sceneSummary} Your compass heading is ${calibration.compassHeading ?? calibration.referenceBearing} degrees.`
+            : `You are safe. Pause where you are. Your compass heading is ${calibration.compassHeading ?? calibration.referenceBearing} degrees.`,
+          locationDescriptionForCaregiver: local
+            ? `Offline check: ${local.sceneSummary} Heading ${calibration.compassHeading ?? calibration.referenceBearing}°.`
+            : `Heading ${calibration.compassHeading ?? calibration.referenceBearing}°, destination ${destination || 'not set'}.`,
+          assistedAt: Date.now(),
+        };
+        setHelpResult(offlineHelp);
+        speakMessage(`${offlineHelp.immediateSafetyAction} ${offlineHelp.reassuranceSpoken}`, {
+          urgent: true,
+          logType: 'help',
+        });
+        return;
+      }
+
+      const res = await fetch('/api/help/assist', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          imageBase64: frame.dataUrl,
+          mimeType: 'image/jpeg',
+          destination,
+          latitude: calibration.gpsLatitude ?? undefined,
+          longitude: calibration.gpsLongitude ?? undefined,
+          language: activeLanguage.name,
+        }),
+      });
+
+      if (!res.ok) {
+        const errPayload = (await res.json().catch(() => ({}))) as { error?: string };
+        throw new Error(errPayload.error || `Help assistant error ${res.status}`);
+      }
+
+      const data = (await res.json()) as HelpAssistResult;
+      setHelpResult(data);
+      speakMessage(`${data.immediateSafetyAction}. ${data.reassuranceSpoken}`, {
+        urgent: false,
+        logType: 'help',
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unable to reach online help.';
+      const fallback: HelpAssistResult = {
+        immediateSafetyAction: 'Pause in place away from moving traffic.',
+        reassuranceSpoken: `${msg} You can still copy your GPS coordinates or call your trusted contact below.`,
+        locationDescriptionForCaregiver: `Heading ${calibration.compassHeading ?? calibration.referenceBearing}°. Destination: ${destination || 'unspecified'}.`,
+        assistedAt: Date.now(),
+      };
+      setHelpResult(fallback);
+      speakMessage(`${fallback.immediateSafetyAction} ${fallback.reassuranceSpoken}`, {
+        urgent: true,
+        logType: 'help',
+      });
+    } finally {
+      setIsHelpLoading(false);
+    }
+  }, [
+    activeLanguage.name,
+    activeRouteId,
+    activeStepIndex,
+    audioSettings.hapticFeedback,
+    audioSettings.localVisionModel,
+    calibration.compassHeading,
+    calibration.gpsLatitude,
+    calibration.gpsLongitude,
+    calibration.referenceBearing,
+    captureCurrentFrame,
+    destination,
+    offlineMode,
+    requestGpsFix,
+    savedRoutes,
+    speakMessage,
+  ]);
 
   // Continuous live guidance interval when Guidance is active
   useEffect(() => {
@@ -437,11 +1397,16 @@ export default function App() {
       precisionLabel: 'Recalibrating',
     }));
 
-    const finishRecalibration = (gpsAcc: number | null) => {
+    const finishRecalibration = (
+      gpsLat: number | null,
+      gpsLng: number | null,
+      gpsAcc: number | null
+    ) => {
       setCalibration((prev) => {
         const lockedBearing = prev.compassHeading ?? prev.referenceBearing;
         const nextCount = prev.calibrationCount + 1;
-        const accuracyText = gpsAcc !== null ? ` GPS accuracy within ${Math.round(gpsAcc)} meters.` : '';
+        const accuracyText =
+          gpsAcc !== null ? ` GPS accuracy within ${Math.round(gpsAcc)} meters.` : '';
         speakMessage(
           `Navigation recalibrated. High precision locked at ${lockedBearing} degrees.${accuracyText} Scanning immediate path now.`,
           { urgent: true, logType: 'calibration' }
@@ -449,6 +1414,8 @@ export default function App() {
         return {
           ...prev,
           referenceBearing: lockedBearing,
+          gpsLatitude: gpsLat ?? prev.gpsLatitude,
+          gpsLongitude: gpsLng ?? prev.gpsLongitude,
           gpsAccuracyMeters: gpsAcc ?? prev.gpsAccuracyMeters,
           lastCalibratedAt: Date.now(),
           calibrationCount: nextCount,
@@ -467,7 +1434,7 @@ export default function App() {
       const fallbackTimer = window.setTimeout(() => {
         if (!settled) {
           settled = true;
-          finishRecalibration(null);
+          finishRecalibration(null, null, null);
         }
       }, 1600);
 
@@ -476,24 +1443,24 @@ export default function App() {
           if (!settled) {
             settled = true;
             window.clearTimeout(fallbackTimer);
-            finishRecalibration(pos.coords.accuracy);
+            finishRecalibration(pos.coords.latitude, pos.coords.longitude, pos.coords.accuracy);
           }
         },
         () => {
           if (!settled) {
             settled = true;
             window.clearTimeout(fallbackTimer);
-            finishRecalibration(null);
+            finishRecalibration(null, null, null);
           }
         },
         { enableHighAccuracy: true, timeout: 1500, maximumAge: 0 }
       );
     } else {
-      window.setTimeout(() => finishRecalibration(null), 450);
+      window.setTimeout(() => finishRecalibration(null, null, null), 450);
     }
   }, [audioSettings, runSpatialScan, speakMessage]);
 
-  // Ask Camera Eyes a spoken or typed question
+  // Ask Jarvis Camera Eyes a spoken or typed question in ANY language
   const handleAskCamera = useCallback(
     async (question: string) => {
       const trimmed = question.trim();
@@ -501,7 +1468,9 @@ export default function App() {
 
       const frame = captureCurrentFrame();
       if (!frame) {
-        speakMessage('Camera feed is not ready yet. Select a camera source first.', { urgent: true });
+        speakMessage('Camera feed is not ready yet. Select a camera source first.', {
+          urgent: true,
+        });
         return;
       }
 
@@ -515,12 +1484,19 @@ export default function App() {
             activeRoute: savedRoutes.find((r) => r.id === activeRouteId) ?? null,
             activeStepIndex,
             headingDegrees: calibration.compassHeading ?? calibration.referenceBearing,
+            localModel: audioSettings.localVisionModel,
           });
           setAnalysis(local);
           const reply = `Offline camera response: ${local.urgentAlert} ${local.safestPathInstruction} ${local.destinationProgress}`;
           speakMessage(reply, { urgent: true, logType: 'answer' });
           return;
         }
+
+        const compactMemory = memories.slice(0, 10).map((m) => ({
+          name: m.name,
+          environment: m.environment,
+          objects: m.recognizedObjects.slice(0, 4),
+        }));
 
         const res = await fetch('/api/vision/ask', {
           method: 'POST',
@@ -531,6 +1507,9 @@ export default function App() {
             question: trimmed,
             destination,
             headingDegrees: calibration.compassHeading ?? calibration.referenceBearing,
+            model: audioSettings.cloudVisionModel,
+            language: activeLanguage.name,
+            savedPlacesSummary: compactMemory,
           }),
         });
 
@@ -555,22 +1534,37 @@ export default function App() {
             : prev
         );
 
-        speakMessage(data.spokenAnswer, { urgent: true, logType: 'answer' });
+        speakMessage(data.spokenAnswer, { urgent: false, logType: 'answer' });
       } catch (err) {
         const message = err instanceof Error ? err.message : 'Unable to answer camera question.';
         setApiNotice(message);
-        speakMessage(message, { urgent: true, logType: 'system' });
+        const local = analyzeFrameOffline(frame.canvas, {
+          destination,
+          activeRoute: savedRoutes.find((r) => r.id === activeRouteId) ?? null,
+          activeStepIndex,
+          headingDegrees: calibration.compassHeading ?? calibration.referenceBearing,
+          localModel: audioSettings.localVisionModel,
+        });
+        setAnalysis(local);
+        speakMessage(
+          `Cloud AI is temporarily busy. Local camera eyes update: ${local.urgentAlert} ${local.safestPathInstruction}`,
+          { urgent: true, logType: 'answer' }
+        );
       } finally {
         setIsAsking(false);
       }
     },
     [
+      activeLanguage.name,
       activeRouteId,
       activeStepIndex,
+      audioSettings.cloudVisionModel,
+      audioSettings.localVisionModel,
       calibration.compassHeading,
       calibration.referenceBearing,
       captureCurrentFrame,
       destination,
+      memories,
       offlineMode,
       savedRoutes,
       speakMessage,
@@ -587,10 +1581,10 @@ export default function App() {
 
     const lines = analysis.visibleObjects.map(
       (obj) =>
-        `${obj.name} at ${obj.clockPosition}, ${obj.distanceText}, ${obj.heightLevel} level. ${obj.spatialNote}`
+        `${obj.name}, ${obj.zone}, ${obj.clockPosition}, ${obj.distanceText}. ${obj.spatialNote}`
     );
-    const fullText = `Surroundings inventory: ${analysis.visibleObjects.length} visible objects. ${lines.join(' ')}`;
-    speakMessage(fullText, { urgent: true, logType: 'answer' });
+    const fullText = `${lines.join(' ')}`;
+    speakMessage(fullText, { urgent: false, logType: 'answer' });
   }, [analysis, runSpatialScan, speakMessage]);
 
   const handleToggleOfflineMode = useCallback(() => {
@@ -599,8 +1593,8 @@ export default function App() {
       audioEngine.playModeToggleTone(next, audioSettings.spatialEarcons);
       speakMessage(
         next
-          ? 'Offline Mode enabled. On-device obstacle detection, stereo audio cues, and cached routes are active without internet.'
-          : 'Online Mode enabled. Live AI camera explanation and detailed object recognition are active.',
+          ? 'Offline Mode enabled. Local on-device obstacle detection, indoor/outdoor location memory, downloaded offline maps, and saved routes are active without mobile data.'
+          : 'Online Mode enabled. Free AI live camera vision, multilingual Jarvis guidance, Lens sign reader, and Google Maps data are active.',
         { urgent: true, logType: 'system' }
       );
       return next;
@@ -620,7 +1614,7 @@ export default function App() {
         }, 250);
       } else {
         audioEngine.stopSpeech();
-        speakMessage('Continuous guidance paused. Tap Scan Scene anytime for a single update.', {
+        speakMessage('Continuous guidance paused. Tap Scan Path anytime for a single update.', {
           urgent: true,
           logType: 'system',
         });
@@ -629,15 +1623,98 @@ export default function App() {
     });
   }, [destination, runSpatialScan, speakMessage]);
 
-  // Interpret spoken voice commands seamlessly
+  // Interpret multilingual spoken voice commands (English, Hindi, Hinglish & global intents)
   const processSpokenCommand = useCallback(
     (rawSpeech: string) => {
       const clean = rawSpeech.trim();
       const lower = clean.toLowerCase();
       if (!clean) return;
 
+      // 1. Voice-triggered language switching (e.g. "Hindi mein bolo", "Speak in Tamil")
+      const switchedLang = detectSpokenLanguageSwitch(clean);
+      if (switchedLang) {
+        handleSelectLanguage(switchedLang.code);
+        return;
+      }
+
+      // 2. Help / Emergency
+      if (
+        lower.includes('help') ||
+        lower.includes('emergency') ||
+        lower.includes('madad') ||
+        lower.includes('मदद') ||
+        lower.includes('बचाओ')
+      ) {
+        void handleAskForHelp();
+        return;
+      }
+
+      // 3. Real-time Location Memory Recall ("Where am I?" / "Main kahan khada hoon?")
+      if (
+        lower.includes('where am i') ||
+        lower.includes('my location') ||
+        lower.includes('kahan hoon') ||
+        lower.includes('kahan khada') ||
+        lower.includes('कहाँ हूँ') ||
+        lower.includes('कहाँ खड़ा') ||
+        lower.includes('कहां खड़ा') ||
+        lower.includes('recall place')
+      ) {
+        void handleRecallWhereAmI();
+        return;
+      }
+
+      // 4. Save Current Place to Location Memory ("Save this place as Kitchen" / "Save Bedroom")
+      const savePlaceMatch = clean.match(
+        /(?:save this place as|remember this place as|record this place as|save room|save place|सेव करो)\s+(.+)/i
+      );
+      if (savePlaceMatch && savePlaceMatch[1]) {
+        const placeName = savePlaceMatch[1].trim();
+        handleRecordCurrentPlace(placeName, inferEnvironmentType(placeName), '');
+        return;
+      }
+
+      // 5. Open a previously recorded indoor/outdoor place directly by name
+      if (
+        lower.includes('open ') ||
+        lower.includes('record') ||
+        lower.includes('memory') ||
+        lower.includes('खोलो')
+      ) {
+        const matchedMem = matchMemoryBySpokenQuery(clean, memories);
+        if (matchedMem) {
+          handleOpenAndGuideMemory(matchedMem);
+          return;
+        }
+      }
+
       if (lower.includes('recalibrate') || lower.includes('calibrate')) {
         handleRecalibrate();
+        return;
+      }
+
+      if (
+        lower.includes('route finished') ||
+        lower.includes('finish route') ||
+        lower.includes('complete route') ||
+        lower.includes('i arrived') ||
+        lower.includes('pahunch gaya') ||
+        lower.includes('पहुंच गया')
+      ) {
+        handleCompleteRouteAndAutoSave();
+        return;
+      }
+
+      if (lower.includes('lens') || lower.includes('read sign') || lower.includes('read text') || lower.includes('पढ़ो')) {
+        void handleLensInspect(clean);
+        return;
+      }
+
+      if (lower.includes('download map') || lower.includes('offline map')) {
+        setActiveSection('routes');
+        speakMessage('Opened Offline Maps panel. Select a region and tap Download Offline Map.', {
+          urgent: true,
+        });
         return;
       }
 
@@ -653,13 +1730,13 @@ export default function App() {
         return;
       }
 
-      if (lower === 'stop' || lower.includes('pause guidance')) {
+      if (lower === 'stop' || lower.includes('pause guidance') || lower === 'रुको') {
         if (isGuidanceActive) handleToggleGuidance();
         else audioEngine.stopSpeech();
         return;
       }
 
-      if (lower.includes('start guidance') || lower.includes('resume guidance')) {
+      if (lower.includes('start guidance') || lower.includes('resume guidance') || lower.includes('शुरू करो')) {
         if (!isGuidanceActive) handleToggleGuidance();
         else void runSpatialScan({ manualTrigger: true });
         return;
@@ -668,7 +1745,8 @@ export default function App() {
       if (
         lower.includes('all objects') ||
         lower.includes('every object') ||
-        lower.includes('describe everything')
+        lower.includes('describe everything') ||
+        lower.includes('सामने क्या है')
       ) {
         setActiveSection('objects');
         handleReadAllObjects();
@@ -676,45 +1754,68 @@ export default function App() {
       }
 
       const navMatch = clean.match(
-        /(?:take me to|navigate to|guide me to|directions to|go to)\s+(.+)/i
+        /(?:take me to|navigate to|guide me to|directions to|go to|find nearest|ले चलो)\s+(.+)/i
       );
       if (navMatch && navMatch[1]) {
         const newDest = navMatch[1].trim();
         setDestination(newDest);
-        // Match an offline cached route if keywords overlap
-        const matchedRoute = savedRoutes.find((r) =>
-          r.destination.toLowerCase().includes(newDest.toLowerCase()) ||
-          r.name.toLowerCase().includes(newDest.toLowerCase())
+
+        // First check if it matches a recorded indoor/outdoor Location Memory!
+        const matchedMem = matchMemoryBySpokenQuery(newDest, memories);
+        if (matchedMem) {
+          handleOpenAndGuideMemory(matchedMem);
+          window.setTimeout(() => {
+            void runSpatialScan({ manualTrigger: true });
+          }, 350);
+          return;
+        }
+
+        const matchedRoute = savedRoutes.find(
+          (r) =>
+            r.destination.toLowerCase().includes(newDest.toLowerCase()) ||
+            r.name.toLowerCase().includes(newDest.toLowerCase())
         );
         if (matchedRoute) {
           setActiveRouteId(matchedRoute.id);
           setActiveStepIndex(0);
           speakMessage(
-            `Destination set to ${matchedRoute.destination}. Cached route loaded. Step 1: ${matchedRoute.steps[0].instruction}`,
+            `Destination set to ${matchedRoute.destination}. Saved offline route loaded. Step 1: ${matchedRoute.steps[0].instruction}`,
             { urgent: true, logType: 'route' }
           );
+        } else if (!offlineMode) {
+          setActiveSection('routes');
+          void handleSearchMapsGrounding(`Walking directions and accessible landmarks to ${newDest}`);
         } else {
           speakMessage(
-            `Destination set to ${newDest}. Scanning camera eyes now to guide your safest path.`,
+            `Destination set to ${newDest}. Scanning camera eyes offline to guide your safest path.`,
             { urgent: true, logType: 'route' }
           );
         }
         window.setTimeout(() => {
           void runSpatialScan({ manualTrigger: true });
-        }, 300);
+        }, 350);
         return;
       }
 
-      // Otherwise treat as a live camera eyes question
+      // Otherwise answer any spoken question directly with Jarvis Camera Eyes in user's language
       void handleAskCamera(clean);
     },
     [
       handleAskCamera,
+      handleAskForHelp,
+      handleCompleteRouteAndAutoSave,
+      handleLensInspect,
+      handleOpenAndGuideMemory,
       handleReadAllObjects,
       handleRecalibrate,
+      handleRecallWhereAmI,
+      handleRecordCurrentPlace,
+      handleSearchMapsGrounding,
+      handleSelectLanguage,
       handleToggleGuidance,
       handleToggleOfflineMode,
       isGuidanceActive,
+      memories,
       offlineMode,
       runSpatialScan,
       savedRoutes,
@@ -722,7 +1823,7 @@ export default function App() {
     ]
   );
 
-  // Voice Recognition Toggle
+  // Multilingual Voice Recognition Toggle
   const handleToggleVoiceCommand = useCallback(() => {
     if (isListening && recognitionRef.current) {
       recognitionRef.current.stop();
@@ -752,7 +1853,7 @@ export default function App() {
     audioEngine.playMicTone(true, audioSettings.spatialEarcons);
 
     const rec = new SpeechRecCtor();
-    rec.lang = 'en-US';
+    rec.lang = getSpeechRecognitionLang(audioSettings.languageCode);
     rec.continuous = false;
     rec.interimResults = true;
 
@@ -774,9 +1875,10 @@ export default function App() {
     rec.onerror = (event) => {
       setIsListening(false);
       if (event.error !== 'no-speech' && event.error !== 'aborted') {
-        speakMessage('Microphone could not capture speech. Please try again or type your question.', {
-          urgent: true,
-        });
+        speakMessage(
+          'Microphone could not capture speech. Please try again or type your question.',
+          { urgent: true }
+        );
       }
     };
 
@@ -796,9 +1898,14 @@ export default function App() {
     } catch {
       setIsListening(false);
     }
-  }, [audioSettings.spatialEarcons, isListening, processSpokenCommand, speakMessage]);
+  }, [
+    audioSettings.languageCode,
+    audioSettings.spatialEarcons,
+    isListening,
+    processSpokenCommand,
+    speakMessage,
+  ]);
 
-  // Select a test camera scene
   const handleSelectSampleScene = useCallback(
     (scene: SampleCameraScene) => {
       stopLiveCamera();
@@ -806,6 +1913,7 @@ export default function App() {
       setCameraMode('sample');
       setActiveSample(scene);
       setDestination(scene.suggestedDestination);
+      setLensResult(null);
       setCalibration((prev) => ({ ...prev, referenceBearing: scene.defaultBearing }));
       resetOfflineMotionBaseline();
 
@@ -815,7 +1923,7 @@ export default function App() {
         setActiveStepIndex(0);
       }
 
-      speakMessage(`Switched camera preview to ${scene.label}. Tap Scan Scene to analyze.`, {
+      speakMessage(`Switched camera preview to ${scene.label}. Tap Scan Path or Where Am I.`, {
         urgent: true,
         logType: 'system',
       });
@@ -823,7 +1931,6 @@ export default function App() {
     [savedRoutes, speakMessage, stopLiveCamera]
   );
 
-  // Upload photo as camera frame
   const handleUploadImage = useCallback(
     (file: File) => {
       stopLiveCamera();
@@ -834,6 +1941,7 @@ export default function App() {
       });
       setCameraMode('upload');
       setCameraError(null);
+      setLensResult(null);
       resetOfflineMotionBaseline();
       speakMessage('Photo loaded into Camera Eyes. Analyzing surroundings now.', {
         urgent: true,
@@ -846,7 +1954,6 @@ export default function App() {
     [runSpatialScan, speakMessage, stopLiveCamera]
   );
 
-  // Offline route handlers
   const handleSelectRoute = useCallback(
     (route: SavedRoute) => {
       setActiveRouteId(route.id);
@@ -855,8 +1962,8 @@ export default function App() {
       setActiveSection('guidance');
       const first = route.steps[0];
       speakMessage(
-        `Selected offline route ${route.name}, ${route.totalDistanceText}. Step 1: ${first.instruction}`,
-        { urgent: true, logType: 'route' }
+        `Selected route ${route.name}, ${route.totalDistanceText}. Step 1: ${first.instruction}`,
+        { urgent: false, logType: 'route' }
       );
     },
     [speakMessage]
@@ -866,15 +1973,20 @@ export default function App() {
     (delta: number) => {
       const route = savedRoutes.find((r) => r.id === activeRouteId);
       if (!route) return;
-      const nextIdx = Math.max(0, Math.min(route.steps.length - 1, activeStepIndex + delta));
-      setActiveStepIndex(nextIdx);
-      const step = route.steps[nextIdx];
+      const nextIdx = activeStepIndex + delta;
+      if (nextIdx >= route.steps.length) {
+        handleCompleteRouteAndAutoSave();
+        return;
+      }
+      const clamped = Math.max(0, nextIdx);
+      setActiveStepIndex(clamped);
+      const step = route.steps[clamped];
       speakMessage(
-        `Step ${nextIdx + 1} of ${route.steps.length}: ${step.instruction} Landmark cue: ${step.landmarkCue}`,
-        { urgent: true, logType: 'route' }
+        `Step ${clamped + 1} of ${route.steps.length}: ${step.instruction} Landmark cue: ${step.landmarkCue}`,
+        { urgent: false, logType: 'route' }
       );
     },
-    [activeRouteId, activeStepIndex, savedRoutes, speakMessage]
+    [activeRouteId, activeStepIndex, handleCompleteRouteAndAutoSave, savedRoutes, speakMessage]
   );
 
   const handleRepeatRouteStep = useCallback(() => {
@@ -883,7 +1995,7 @@ export default function App() {
     if (!route || !step) return;
     speakMessage(
       `Route to ${route.destination}, step ${activeStepIndex + 1}: ${step.instruction} Landmark cue: ${step.landmarkCue}`,
-      { urgent: true, logType: 'route' }
+      { urgent: false, logType: 'route' }
     );
   }, [activeRouteId, activeStepIndex, savedRoutes, speakMessage]);
 
@@ -936,6 +2048,7 @@ export default function App() {
         target &&
         (target.tagName === 'INPUT' ||
           target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
           target.isContentEditable)
       ) {
         return;
@@ -949,12 +2062,21 @@ export default function App() {
       } else if (key === 's') {
         e.preventDefault();
         void runSpatialScan({ manualTrigger: true });
+      } else if (key === 'l') {
+        e.preventDefault();
+        void handleLensInspect();
+      } else if (key === 'm') {
+        e.preventDefault();
+        void handleRecallWhereAmI();
       } else if (key === 'r') {
         e.preventDefault();
         handleRecalibrate();
       } else if (key === 'o') {
         e.preventDefault();
         handleToggleOfflineMode();
+      } else if (key === 'h') {
+        e.preventDefault();
+        void handleAskForHelp();
       } else if (key === 'g') {
         e.preventDefault();
         handleToggleGuidance();
@@ -966,7 +2088,10 @@ export default function App() {
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [
+    handleAskForHelp,
+    handleLensInspect,
     handleReadAllObjects,
+    handleRecallWhereAmI,
     handleRecalibrate,
     handleToggleGuidance,
     handleToggleOfflineMode,
@@ -1000,27 +2125,30 @@ export default function App() {
         onToggleGuidance={handleToggleGuidance}
       />
 
-      {/* Main Responsive Workspace (Full 1440px presence on desktop, thumb-ergonomic on mobile) */}
-      <main
-        id="main-workspace"
-        className="mx-auto max-w-7xl px-4 pt-5 sm:px-6 lg:px-8"
-      >
-        {/* Clean Contextual Intro Line */}
-        <div className="mb-5 flex flex-wrap items-baseline justify-between gap-x-6 gap-y-2">
+      {/* Main Responsive Workspace */}
+      <main id="main-workspace" className="mx-auto max-w-7xl px-4 pt-5 sm:px-6 lg:px-8">
+        {/* Clean Contextual Intro Bar with PWA Install Trigger */}
+        <div className="mb-5 flex flex-wrap items-center justify-between gap-4">
           <div>
             <h1 className="font-display text-2xl sm:text-3xl font-extrabold tracking-tight text-stone-950 dark:text-stone-50">
               Voice-Guided Camera Eyes
             </h1>
             <p className="mt-1 text-sm text-stone-600 dark:text-stone-400">
-              Real-time obstacle alerts, full spatial object awareness, double-tap precision recalibration, and offline travel support.
+              Multilingual Jarvis guidance, live object recognition &amp; turn directions, indoor/outdoor location memory, and downloadable offline maps.
             </p>
           </div>
-          <div className="flex flex-wrap items-center gap-2 font-mono text-xs tabular-nums text-stone-600 dark:text-stone-400">
-            <span>{offlineMode ? 'Offline Mode Active' : 'Online AI Vision'}</span>
-            <span aria-hidden="true">·</span>
-            <span>{calibration.precisionLabel}</span>
-            <span aria-hidden="true">·</span>
-            <span>{analysis ? `${analysis.visibleObjects.length} Objects Mapped` : 'Ready to Scan'}</span>
+
+          <div className="flex flex-wrap items-center gap-3">
+            <div className="flex flex-wrap items-center gap-2 font-mono text-xs tabular-nums text-stone-600 dark:text-stone-400">
+              <span>{activeLanguage.nativeLabel}</span>
+              <span aria-hidden="true">·</span>
+              <span>{offlineMode ? 'Offline Local Models' : audioSettings.cloudVisionModel}</span>
+              <span aria-hidden="true">·</span>
+              <span>{memories.length} Saved Places</span>
+            </div>
+            <PWAInstallButton
+              onAnnounce={(msg) => speakMessage(msg, { urgent: true, logType: 'system' })}
+            />
           </div>
         </div>
 
@@ -1056,7 +2184,7 @@ export default function App() {
               imageRef={imageRef}
               facingMode={facingMode}
               offlineMode={offlineMode}
-              isScanning={isScanning}
+              isScanning={isScanning || isLensInspecting || isRecallingLocation}
               isGuidanceActive={isGuidanceActive}
               analysis={analysis}
               calibration={calibration}
@@ -1071,7 +2199,7 @@ export default function App() {
                 const text =
                   analysis?.urgentAlert ||
                   lastSpokenAlertRef.current ||
-                  'No voice alert yet. Tap Scan Scene to analyze your path.';
+                  'No voice alert yet. Tap Scan Path or Lens Inspect to analyze your view.';
                 speakMessage(text, { urgent: true });
               }}
             />
@@ -1081,16 +2209,19 @@ export default function App() {
               voiceSupported={voiceSupported}
               transcriptPreview={transcriptPreview}
               isScanning={isScanning}
+              isLensInspecting={isLensInspecting}
               offlineMode={offlineMode}
               isCalibrating={calibration.isCalibrating}
               onToggleVoiceCommand={handleToggleVoiceCommand}
               onScanNow={() => void runSpatialScan({ manualTrigger: true })}
+              onLensInspect={() => void handleLensInspect()}
               onRecalibrate={handleRecalibrate}
               onToggleOfflineMode={handleToggleOfflineMode}
+              onAskForHelp={() => void handleAskForHelp()}
             />
           </div>
 
-          {/* Right Column: Spatial Guidance, Every Visible Object, Offline Routes & Audio Settings (5 cols on desktop) */}
+          {/* Right Column: Multilingual Jarvis Guidance, Objects, Location Memory, Offline Maps & Free/Local Models */}
           <div className="lg:col-span-5">
             <SurroundingsPanel
               activeSection={activeSection}
@@ -1101,12 +2232,14 @@ export default function App() {
               isAsking={isAsking}
               offlineMode={offlineMode}
               analysis={analysis}
+              lensResult={lensResult}
               logs={logs}
               savedRoutes={savedRoutes}
               activeRouteId={activeRouteId}
               activeStepIndex={activeStepIndex}
               onSelectRoute={handleSelectRoute}
               onStepRoute={handleStepRoute}
+              onCompleteRouteAndAutoSave={handleCompleteRouteAndAutoSave}
               onRepeatRouteStep={handleRepeatRouteStep}
               onSaveCustomRoute={handleSaveCustomRoute}
               onSpeakText={(text, urgent) => speakMessage(text, { urgent })}
@@ -1115,12 +2248,48 @@ export default function App() {
               onUpdateAudioSettings={(patch) =>
                 setAudioSettings((prev) => ({ ...prev, ...patch }))
               }
+              onSelectLanguage={handleSelectLanguage}
               isDarkTheme={isDarkTheme}
               onToggleTheme={() => setIsDarkTheme((prev) => !prev)}
+              memories={memories}
+              activeMemoryId={activeMemoryId}
+              isRecallingLocation={isRecallingLocation}
+              lastRecallSummary={lastRecallSummary}
+              onRecordCurrentPlace={(name, env, notes) =>
+                handleRecordCurrentPlace(name, env, notes, false)
+              }
+              onRecallWhereAmI={() => void handleRecallWhereAmI()}
+              onOpenAndGuideMemory={handleOpenAndGuideMemory}
+              onDeleteMemory={handleDeleteMemory}
+              gpsLatitude={calibration.gpsLatitude}
+              gpsLongitude={calibration.gpsLongitude}
+              downloadedRegions={downloadedRegions}
+              isDownloadingRegion={isDownloadingRegion}
+              downloadProgress={downloadProgress}
+              mapsGroundingResult={mapsGroundingResult}
+              isSearchingMaps={isSearchingMaps}
+              onDownloadRegion={(params) => void handleDownloadOfflineRegion(params)}
+              onDeleteRegion={(region) => void handleDeleteOfflineRegion(region)}
+              onSelectRegionForOfflineUse={handleSelectRegionForOfflineUse}
+              onSearchMapsGrounding={(q, lat, lng) => void handleSearchMapsGrounding(q, lat, lng)}
+              onRequestCurrentGps={requestGpsFix}
             />
           </div>
         </div>
       </main>
+
+      {/* Ask for Help Orientation & Emergency Modal */}
+      <HelpAssistModal
+        isOpen={isHelpModalOpen}
+        isLoading={isHelpLoading}
+        helpResult={helpResult}
+        calibration={calibration}
+        destination={destination}
+        trustedHelperPhone={audioSettings.trustedHelperPhone}
+        onClose={() => setIsHelpModalOpen(false)}
+        onRefreshHelp={() => void handleAskForHelp()}
+        onSpeakText={(text, urgent) => speakMessage(text, { urgent })}
+      />
 
       {/* Mobile Compact Thumb-Zone Bottom Bar */}
       <MobileBottomBar

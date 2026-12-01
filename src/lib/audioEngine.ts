@@ -205,6 +205,8 @@ class ClearWayAudioEngine {
     options: {
       priority?: 'urgent' | 'normal';
       rate?: number;
+      langCode?: string;
+      languageName?: string;
       useGeminiTts?: boolean;
       offlineMode?: boolean;
       onStart?: () => void;
@@ -216,6 +218,8 @@ class ClearWayAudioEngine {
     const {
       priority = 'normal',
       rate = 1.15,
+      langCode = 'en-US',
+      languageName = 'English',
       useGeminiTts = false,
       offlineMode = false,
       onStart,
@@ -226,19 +230,20 @@ class ClearWayAudioEngine {
       this.stopSpeech();
     }
 
-    // Use Gemini Natural Voice only when explicitly enabled, online, and non-urgent
+    // Use Gemini Natural AI Voice when enabled, online, and non-urgent
     if (useGeminiTts && !offlineMode && priority !== 'urgent') {
       try {
         const res = await fetch('/api/voice/tts', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ text }),
+          body: JSON.stringify({ text, languageName }),
         });
         if (res.ok) {
-          const data = (await res.json()) as { audioBase64?: string };
+          const data = (await res.json()) as { audioBase64?: string; mimeType?: string };
           if (data.audioBase64) {
             this.stopSpeech();
-            const audio = new Audio(`data:audio/wav;base64,${data.audioBase64}`);
+            const mime = data.mimeType || 'audio/wav';
+            const audio = new Audio(`data:${mime};base64,${data.audioBase64}`);
             audio.playbackRate = Math.min(1.6, Math.max(0.85, rate));
             this.activeHtmlAudio = audio;
             audio.onplay = () => onStart?.();
@@ -248,7 +253,7 @@ class ClearWayAudioEngine {
             };
             audio.onerror = () => {
               this.activeHtmlAudio = null;
-              this.speakWithBrowser(text, rate, false, onStart, onEnd);
+              this.speakWithBrowser(text, rate, langCode, false, onStart, onEnd);
             };
             await audio.play();
             return;
@@ -259,12 +264,13 @@ class ClearWayAudioEngine {
       }
     }
 
-    this.speakWithBrowser(text, rate, priority === 'urgent', onStart, onEnd);
+    this.speakWithBrowser(text, rate, langCode, priority === 'urgent', onStart, onEnd);
   }
 
   private speakWithBrowser(
     text: string,
     rate: number,
+    langCode: string,
     interrupt: boolean,
     onStart?: () => void,
     onEnd?: () => void
@@ -278,15 +284,21 @@ class ClearWayAudioEngine {
       window.speechSynthesis.cancel();
     }
 
+    const effectiveLang = langCode === 'hi-Latn' ? 'hi-IN' : langCode;
+    const baseLang = effectiveLang.split('-')[0].toLowerCase();
+
     const utterance = new SpeechSynthesisUtterance(text);
+    utterance.lang = effectiveLang;
     utterance.rate = Math.min(2.0, Math.max(0.75, rate));
     utterance.pitch = 1.0;
     utterance.volume = 1.0;
 
-    // Prefer a clear local English voice if available
+    // Match the clearest available voice for the user's selected language
     const voices = window.speechSynthesis.getVoices();
     const preferred =
-      voices.find((v) => v.lang.startsWith('en') && v.localService) ||
+      voices.find((v) => v.lang.toLowerCase() === effectiveLang.toLowerCase()) ||
+      voices.find((v) => v.lang.toLowerCase().startsWith(baseLang) && v.localService) ||
+      voices.find((v) => v.lang.toLowerCase().startsWith(baseLang)) ||
       voices.find((v) => v.lang.startsWith('en'));
     if (preferred) {
       utterance.voice = preferred;

@@ -12,6 +12,10 @@ export type SpatialZone = 'left' | 'center' | 'right';
 export type HeightLevel = 'ground' | 'waist' | 'head';
 export type SeverityLevel = 'high' | 'medium' | 'low';
 
+export type FreeCloudModelId = 'gemini-4-hydrogen' | 'gemini-3.1-flash-lite';
+export type LocalVisionModelId = 'local-corridor-sobel' | 'local-motion-hazard';
+export type EnvironmentType = 'indoor' | 'outdoor';
+
 export interface DetectedObstacle {
   id: string;
   name: string;
@@ -37,14 +41,71 @@ export interface VisionAnalysisResult {
   urgentAlert: string;
   urgencyLevel: UrgencyLevel;
   safestPathDirection: PathDirection;
+  directionalTurnCue?: string;
   safestPathInstruction: string;
   sceneSummary: string;
   destinationProgress: string;
+  environmentType?: EnvironmentType;
+  matchedMemoryName?: string | null;
   lightingCondition: 'bright' | 'moderate' | 'dim';
   obstacles: DetectedObstacle[];
   visibleObjects: VisibleObject[];
   analyzedAt: number;
   source: 'online-gemini' | 'offline-local';
+  modelUsed?: string;
+}
+
+export interface LocationMemoryRecord {
+  id: string;
+  name: string;
+  environment: EnvironmentType;
+  sceneSummary: string;
+  recognizedObjects: string[];
+  navigationNotes: string;
+  headingDegrees: number | null;
+  latitude: number | null;
+  longitude: number | null;
+  visualSignature: number[];
+  thumbnailDataUrl: string;
+  visitCount: number;
+  createdAt: number;
+  lastVisitedAt: number;
+  autoRecorded: boolean;
+}
+
+export interface LensInspectionResult {
+  headline: string;
+  spokenGuide: string;
+  detectedText: string[];
+  identifiedEntities: Array<{
+    label: string;
+    category: string;
+    clockPosition: string;
+    detail: string;
+  }>;
+  safetyInstruction: string;
+  inspectedAt: number;
+  modelUsed?: string;
+}
+
+export interface GroundedPlaceLink {
+  title: string;
+  uri: string;
+  reviewSnippets: Array<{ text: string; uri?: string }>;
+}
+
+export interface MapsGroundingResult {
+  query: string;
+  answerText: string;
+  places: GroundedPlaceLink[];
+  groundedAt: number;
+}
+
+export interface HelpAssistResult {
+  reassuranceSpoken: string;
+  locationDescriptionForCaregiver: string;
+  immediateSafetyAction: string;
+  assistedAt: number;
 }
 
 export interface RouteWaypoint {
@@ -62,12 +123,32 @@ export interface SavedRoute {
   totalDistanceText: string;
   estimatedMinutes: number;
   cachedOffline: boolean;
+  completedCount?: number;
+  lastCompletedAt?: number;
+  autoSaved?: boolean;
   steps: RouteWaypoint[];
+}
+
+export interface OfflineMapRegion {
+  id: string;
+  name: string;
+  centerLat: number;
+  centerLng: number;
+  radiusKm: number;
+  zoomLevels: number[];
+  tileCount: number;
+  cachedTileCount: number;
+  estimatedSizeMb: number;
+  downloadedAt: number;
+  landmarkSummary: string;
+  groundedPlaces: GroundedPlaceLink[];
 }
 
 export interface CalibrationState {
   compassHeading: number | null;
   referenceBearing: number;
+  gpsLatitude: number | null;
+  gpsLongitude: number | null;
   gpsAccuracyMeters: number | null;
   lastCalibratedAt: number | null;
   calibrationCount: number;
@@ -76,12 +157,17 @@ export interface CalibrationState {
 }
 
 export interface AudioSettings {
+  languageCode: string;
   speechRate: number;
   autoScanIntervalSec: number; // 0 = manual, 3 = rapid, 5 = balanced
   spatialEarcons: boolean;
   hapticFeedback: boolean;
   voiceEngine: 'device' | 'gemini';
+  cloudVisionModel: FreeCloudModelId;
+  localVisionModel: LocalVisionModelId;
   announceAllObjectsOnScan: boolean;
+  autoRecordMemory: boolean;
+  trustedHelperPhone: string;
 }
 
 export type CameraSourceMode = 'live' | 'sample' | 'upload';
@@ -98,7 +184,7 @@ export interface SampleCameraScene {
 export interface GuidanceLogEntry {
   id: string;
   timestamp: number;
-  type: 'alert' | 'answer' | 'calibration' | 'route' | 'system';
+  type: 'alert' | 'answer' | 'lens' | 'maps' | 'calibration' | 'route' | 'help' | 'system';
   text: string;
   urgency?: UrgencyLevel;
 }
