@@ -1,0 +1,6 @@
+{
+  "name": "ClearWay",
+  "description": "Voice-guided navigation and live camera spatial awareness assistant for blind and visually impaired travelers with real-time obstacle alerts, double-tap recalibration, and offline mode.",
+  "requestFramePermissions": ["camera", "microphone", "geolocation"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
