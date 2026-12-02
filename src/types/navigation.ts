@@ -130,11 +130,16 @@ export interface RouteWaypoint {
   landmarkCue: string;
   lat?: number;
   lng?: number;
+  endLat?: number;
+  endLng?: number;
+  maneuver?: string;
+  durationSeconds?: number;
 }
 
 export interface SavedRoute {
   id: string;
   name: string;
+  originLabel?: string;
   destination: string;
   totalDistanceText: string;
   estimatedMinutes: number;
@@ -142,6 +147,8 @@ export interface SavedRoute {
   completedCount?: number;
   lastCompletedAt?: number;
   autoSaved?: boolean;
+  routeSource?: 'google-routes' | 'map-plot' | 'offline-preset';
+  savedAt?: number;
   coordinates?: RouteCoordinate[];
   steps: RouteWaypoint[];
 }

@@ -1162,6 +1162,443 @@ async function startServer() {
     }
   });
 
+  // --- Google Maps Platform Server-Side Proxy Helpers (Routes API v2 + Street View Static API) ---
+  const getGoogleMapsServerKey = (): string =>
+    (process.env.GOOGLE_MAPS_API_KEY || process.env.VITE_GOOGLE_MAPS_API_KEY || '').trim();
+
+  const isValidLatLng = (lat: unknown, lng: unknown): boolean =>
+    typeof lat === 'number' &&
+    typeof lng === 'number' &&
+    Number.isFinite(lat) &&
+    Number.isFinite(lng) &&
+    lat >= -90 &&
+    lat <= 90 &&
+    lng >= -180 &&
+    lng <= 180;
+
+  const decodeGooglePolyline = (encoded: string): Array<{ lat: number; lng: number }> => {
+    const points: Array<{ lat: number; lng: number }> = [];
+    let index = 0;
+    let lat = 0;
+    let lng = 0;
+    while (index < encoded.length) {
+      let result = 0;
+      let shift = 0;
+      let byte = 0;
+      do {
+        byte = encoded.charCodeAt(index++) - 63;
+        result |= (byte & 0x1f) << shift;
+        shift += 5;
+      } while (byte >= 0x20 && index < encoded.length);
+      lat += result & 1 ? ~(result >> 1) : result >> 1;
+
+      result = 0;
+      shift = 0;
+      do {
+        byte = encoded.charCodeAt(index++) - 63;
+        result |= (byte & 0x1f) << shift;
+        shift += 5;
+      } while (byte >= 0x20 && index < encoded.length);
+      lng += result & 1 ? ~(result >> 1) : result >> 1;
+
+      points.push({
+        lat: Number((lat / 1e5).toFixed(6)),
+        lng: Number((lng / 1e5).toFixed(6)),
+      });
+    }
+    return points;
+  };
+
+  const computeStepBearing = (
+    from: { lat: number; lng: number },
+    to: { lat: number; lng: number }
+  ): number => {
+    const toRad = (deg: number) => (deg * Math.PI) / 180;
+    const toDeg = (rad: number) => (rad * 180) / Math.PI;
+    const phi1 = toRad(from.lat);
+    const phi2 = toRad(to.lat);
+    const dLambda = toRad(to.lng - from.lng);
+    const y = Math.sin(dLambda) * Math.cos(phi2);
+    const x =
+      Math.cos(phi1) * Math.sin(phi2) -
+      Math.sin(phi1) * Math.cos(phi2) * Math.cos(dLambda);
+    return Math.round((toDeg(Math.atan2(y, x)) + 360) % 360);
+  };
+
+  const buildRoutesWaypoint = (
+    input: unknown
+  ): { address?: string; location?: { latLng: { latitude: number; longitude: number } } } | null => {
+    if (typeof input === 'string') {
+      const trimmed = input.trim();
+      if (!trimmed || trimmed.length > 260) return null;
+      return { address: trimmed };
+    }
+    if (input && typeof input === 'object') {
+      const obj = input as { lat?: unknown; lng?: unknown; address?: unknown };
+      if (isValidLatLng(obj.lat, obj.lng)) {
+        return {
+          location: {
+            latLng: {
+              latitude: Number(obj.lat),
+              longitude: Number(obj.lng),
+            },
+          },
+        };
+      }
+      if (typeof obj.address === 'string' && obj.address.trim() && obj.address.trim().length <= 260) {
+        return { address: obj.address.trim() };
+      }
+    }
+    return null;
+  };
+
+  // Report whether Google Maps Platform server routes & client JS key are configured (never returns secret key)
+  app.get('/api/maps/config', (_req, res) => {
+    res.json({
+      googleMapsEnabled: Boolean(getGoogleMapsServerKey()),
+      hasClientKey: Boolean((process.env.VITE_GOOGLE_MAPS_API_KEY || '').trim()),
+    });
+  });
+
+  // Exact Walking Route Calculation via Google Maps Platform Routes API v2
+  app.post('/api/maps/route', async (req, res) => {
+    try {
+      const apiKey = getGoogleMapsServerKey();
+      if (!apiKey) {
+        res.status(503).json({
+          code: 'MAPS_KEY_NOT_CONFIGURED',
+          error:
+            'Google Maps Platform API key is not configured yet. Enable Google Maps in Settings or set GOOGLE_MAPS_API_KEY and VITE_GOOGLE_MAPS_API_KEY.',
+        });
+        return;
+      }
+
+      const {
+        origin,
+        destination,
+        intermediates = [],
+        languageCode = 'en-US',
+      } = req.body ?? {};
+
+      const originWp = buildRoutesWaypoint(origin);
+      const destWp = buildRoutesWaypoint(destination);
+      if (!originWp || !destWp) {
+        res.status(400).json({
+          error: 'Valid origin and destination (address or lat/lng coordinates) are required.',
+        });
+        return;
+      }
+
+      const validIntermediates = Array.isArray(intermediates)
+        ? intermediates
+            .slice(0, 10)
+            .map((wp) => buildRoutesWaypoint(wp))
+            .filter((wp): wp is NonNullable<typeof wp> => wp !== null)
+        : [];
+
+      const safeLang =
+        typeof languageCode === 'string' && /^[a-zA-Z]{2,3}(-[a-zA-Z0-9]{2,4})?$/.test(languageCode)
+          ? languageCode
+          : 'en-US';
+
+      const routesBody: Record<string, unknown> = {
+        origin: originWp,
+        destination: destWp,
+        travelMode: 'WALK',
+        computeAlternativeRoutes: false,
+        languageCode: safeLang,
+        units: 'METRIC',
+      };
+      if (validIntermediates.length > 0) {
+        routesBody.intermediates = validIntermediates;
+      }
+
+      const fieldMask = [
+        'routes.distanceMeters',
+        'routes.duration',
+        'routes.polyline.encodedPolyline',
+        'routes.legs.distanceMeters',
+        'routes.legs.duration',
+        'routes.legs.startLocation',
+        'routes.legs.endLocation',
+        'routes.legs.steps.distanceMeters',
+        'routes.legs.steps.staticDuration',
+        'routes.legs.steps.navigationInstruction',
+        'routes.legs.steps.startLocation',
+        'routes.legs.steps.endLocation',
+      ].join(',');
+
+      const upstream = await fetch(
+        'https://routes.googleapis.com/directions/v2:computeRoutes',
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Goog-Api-Key': apiKey,
+            'X-Goog-Maps-Solution-ID': 'gmp_mcp_codeassist_v1_aistudio',
+            'X-Goog-FieldMask': fieldMask,
+          },
+          body: JSON.stringify(routesBody),
+        }
+      );
+
+      if (!upstream.ok) {
+        const errText = await upstream.text().catch(() => '');
+        let friendly = 'Google Routes API could not compute this walking route.';
+        try {
+          const parsedErr = JSON.parse(errText) as { error?: { message?: string } };
+          if (parsedErr?.error?.message) {
+            friendly = parsedErr.error.message;
+          }
+        } catch {
+          // keep default message
+        }
+        res.status(upstream.status >= 400 && upstream.status < 500 ? 400 : 502).json({
+          error: friendly,
+        });
+        return;
+      }
+
+      const data = (await upstream.json()) as {
+        routes?: Array<{
+          distanceMeters?: number;
+          duration?: string;
+          polyline?: { encodedPolyline?: string };
+          legs?: Array<{
+            distanceMeters?: number;
+            duration?: string;
+            startLocation?: { latLng?: { latitude: number; longitude: number } };
+            endLocation?: { latLng?: { latitude: number; longitude: number } };
+            steps?: Array<{
+              distanceMeters?: number;
+              staticDuration?: string;
+              navigationInstruction?: {
+                maneuver?: string;
+                instructions?: string;
+              };
+              startLocation?: { latLng?: { latitude: number; longitude: number } };
+              endLocation?: { latLng?: { latitude: number; longitude: number } };
+            }>;
+          }>;
+        }>;
+      };
+
+      const primaryRoute = data.routes?.[0];
+      if (!primaryRoute) {
+        res.status(404).json({
+          error: 'No pedestrian walking route found between those locations.',
+        });
+        return;
+      }
+
+      const encoded = primaryRoute.polyline?.encodedPolyline || '';
+      const polylineCoordinates = encoded ? decodeGooglePolyline(encoded) : [];
+
+      const totalDistanceMeters = Math.max(1, Math.round(primaryRoute.distanceMeters ?? 0));
+      const rawDurationSec = parseInt(String(primaryRoute.duration || '0').replace(/s$/, ''), 10);
+      const estimatedMinutes = Math.max(
+        1,
+        Number.isFinite(rawDurationSec) && rawDurationSec > 0
+          ? Math.round(rawDurationSec / 60)
+          : Math.round(totalDistanceMeters / 75)
+      );
+
+      const now = Date.now();
+      const steps: Array<{
+        id: string;
+        instruction: string;
+        distanceMeters: number;
+        targetBearing: number;
+        landmarkCue: string;
+        lat?: number;
+        lng?: number;
+        endLat?: number;
+        endLng?: number;
+        maneuver?: string;
+        durationSeconds?: number;
+      }> = [];
+
+      let stepCounter = 0;
+      for (const leg of primaryRoute.legs ?? []) {
+        for (const st of leg.steps ?? []) {
+          stepCounter += 1;
+          const startLatLng = st.startLocation?.latLng;
+          const endLatLng = st.endLocation?.latLng;
+          const lat = startLatLng ? Number(startLatLng.latitude.toFixed(6)) : undefined;
+          const lng = startLatLng ? Number(startLatLng.longitude.toFixed(6)) : undefined;
+          const endLat = endLatLng ? Number(endLatLng.latitude.toFixed(6)) : undefined;
+          const endLng = endLatLng ? Number(endLatLng.longitude.toFixed(6)) : undefined;
+          const bearing =
+            lat !== undefined && lng !== undefined && endLat !== undefined && endLng !== undefined
+              ? computeStepBearing({ lat, lng }, { lat: endLat, lng: endLng })
+              : 0;
+          const distM = Math.max(1, Math.round(st.distanceMeters ?? 10));
+          const stepSec = parseInt(String(st.staticDuration || '0').replace(/s$/, ''), 10);
+          const maneuver = st.navigationInstruction?.maneuver || 'STRAIGHT';
+          const instruction =
+            (st.navigationInstruction?.instructions || '').replace(/\s+/g, ' ').trim() ||
+            `Continue walking ${distM} meters along the footpath.`;
+
+          steps.push({
+            id: `groute-step-${now}-${stepCounter}`,
+            instruction,
+            distanceMeters: distM,
+            targetBearing: bearing,
+            landmarkCue:
+              maneuver === 'DEPART'
+                ? 'Starting point on Google Maps walking route'
+                : `Maneuver: ${maneuver.replace(/_/g, ' ').toLowerCase()} · ${distM}m (~${Math.max(
+                    1,
+                    Math.round(distM / 0.72)
+                  )} steps)`,
+            lat,
+            lng,
+            endLat,
+            endLng,
+            maneuver,
+            durationSeconds: Number.isFinite(stepSec) ? stepSec : Math.round(distM / 1.25),
+          });
+        }
+      }
+
+      const firstLegStart = primaryRoute.legs?.[0]?.startLocation?.latLng;
+      const lastLegEnd =
+        primaryRoute.legs?.[Math.max(0, (primaryRoute.legs?.length ?? 1) - 1)]?.endLocation?.latLng;
+
+      res.json({
+        totalDistanceMeters,
+        estimatedMinutes,
+        polylineCoordinates,
+        steps,
+        originCoords: firstLegStart
+          ? { lat: firstLegStart.latitude, lng: firstLegStart.longitude }
+          : polylineCoordinates[0] ?? null,
+        destinationCoords: lastLegEnd
+          ? { lat: lastLegEnd.latitude, lng: lastLegEnd.longitude }
+          : polylineCoordinates[polylineCoordinates.length - 1] ?? null,
+        source: 'google-routes',
+      });
+    } catch (err) {
+      const { status, message } = getFriendlyApiError(err);
+      res.status(status).json({ error: message });
+    }
+  });
+
+  // Free Street View Metadata Availability Check (never incurs static image charges)
+  app.get('/api/maps/streetview/metadata', async (req, res) => {
+    try {
+      const apiKey = getGoogleMapsServerKey();
+      if (!apiKey) {
+        res.json({ available: false, reason: 'MAPS_KEY_NOT_CONFIGURED' });
+        return;
+      }
+
+      const lat = Number(req.query.lat);
+      const lng = Number(req.query.lng);
+      if (!isValidLatLng(lat, lng)) {
+        res.status(400).json({ available: false, error: 'Valid lat and lng query parameters are required.' });
+        return;
+      }
+
+      const source = req.query.source === 'outdoor' ? 'outdoor' : 'default';
+      const metaUrl = new URL('https://maps.googleapis.com/maps/api/streetview/metadata');
+      metaUrl.searchParams.set('location', `${lat.toFixed(6)},${lng.toFixed(6)}`);
+      metaUrl.searchParams.set('radius', '50');
+      metaUrl.searchParams.set('source', source);
+      metaUrl.searchParams.set('key', apiKey);
+
+      const upstream = await fetch(metaUrl.toString(), {
+        headers: {
+          'X-Goog-Maps-Solution-ID': 'gmp_mcp_codeassist_v1_aistudio',
+        },
+      });
+      const data = (await upstream.json()) as {
+        status?: string;
+        date?: string;
+        copyright?: string;
+        location?: { lat: number; lng: number };
+      };
+
+      res.json({
+        available: data.status === 'OK',
+        status: data.status || 'ZERO_RESULTS',
+        date: data.date ?? null,
+        copyright: data.copyright ?? null,
+        location: data.location ?? null,
+      });
+    } catch {
+      res.json({ available: false, reason: 'METADATA_UNAVAILABLE' });
+    }
+  });
+
+  // Real Google Street View Static Image Proxy (keeps API key strictly server-side, returns 404 when no imagery)
+  app.get('/api/maps/streetview', async (req, res) => {
+    try {
+      const apiKey = getGoogleMapsServerKey();
+      if (!apiKey) {
+        res.status(503).json({ error: 'Google Maps API key not configured.' });
+        return;
+      }
+
+      const lat = Number(req.query.lat);
+      const lng = Number(req.query.lng);
+      if (!isValidLatLng(lat, lng)) {
+        res.status(400).json({ error: 'Valid lat and lng are required.' });
+        return;
+      }
+
+      const rawHeading = req.query.heading !== undefined ? Number(req.query.heading) : undefined;
+      const rawFov = req.query.fov !== undefined ? Number(req.query.fov) : 90;
+      const rawPitch = req.query.pitch !== undefined ? Number(req.query.pitch) : 0;
+      const allowedSizes = new Set(['640x360', '480x270', '600x340']);
+      const size = typeof req.query.size === 'string' && allowedSizes.has(req.query.size)
+        ? req.query.size
+        : '640x360';
+
+      const svUrl = new URL('https://maps.googleapis.com/maps/api/streetview');
+      svUrl.searchParams.set('size', size);
+      svUrl.searchParams.set('location', `${lat.toFixed(6)},${lng.toFixed(6)}`);
+      svUrl.searchParams.set('radius', '50');
+      svUrl.searchParams.set('return_error_code', 'true');
+      svUrl.searchParams.set('source', 'default');
+
+      if (rawHeading !== undefined && Number.isFinite(rawHeading)) {
+        const normalizedHeading = ((rawHeading % 360) + 360) % 360;
+        svUrl.searchParams.set('heading', normalizedHeading.toFixed(1));
+      }
+
+      const clampedFov = Number.isFinite(rawFov) ? Math.max(20, Math.min(120, rawFov)) : 90;
+      svUrl.searchParams.set('fov', clampedFov.toFixed(0));
+
+      const clampedPitch = Number.isFinite(rawPitch) ? Math.max(-45, Math.min(45, rawPitch)) : 0;
+      svUrl.searchParams.set('pitch', clampedPitch.toFixed(0));
+
+      svUrl.searchParams.set('key', apiKey);
+      svUrl.searchParams.set('solution_id', 'gmp_mcp_codeassist_v1_aistudio');
+
+      const upstream = await fetch(svUrl.toString(), {
+        headers: {
+          'X-Goog-Maps-Solution-ID': 'gmp_mcp_codeassist_v1_aistudio',
+        },
+      });
+
+      if (!upstream.ok) {
+        res.status(upstream.status === 404 ? 404 : 502).json({
+          error: 'No Street View image available for this step coordinate.',
+        });
+        return;
+      }
+
+      const contentType = upstream.headers.get('content-type') || 'image/jpeg';
+      const arrayBuf = await upstream.arrayBuffer();
+      res.setHeader('Content-Type', contentType);
+      res.setHeader('Cache-Control', 'private, max-age=300');
+      res.send(Buffer.from(arrayBuf));
+    } catch {
+      res.status(502).json({ error: 'Unable to load Street View image.' });
+    }
+  });
+
   // Emergency / Mobility "Ask for Help" Camera & Orientation Assistant
   app.post('/api/help/assist', async (req, res) => {
     try {

@@ -1809,38 +1809,58 @@ export default function App() {
     );
   }, [requestGpsFix, speakMessage]);
 
-  // Save a plotted or GPS-recorded route directly from the Close-Up Street Map
+  // Save an exact Google Routes API walking route or plotted/GPS-recorded route directly from the Close-Up Street Map
   const handleSaveMapRoute = useCallback(
     (params: {
       name: string;
+      originLabel?: string;
       destination: string;
       coordinates: RouteCoordinate[];
       totalMeters: number;
+      estimatedMinutes?: number;
+      steps?: RouteWaypoint[];
+      routeSource?: 'google-routes' | 'map-plot';
     }) => {
-      const { name, destination: destName, coordinates, totalMeters } = params;
+      const {
+        name,
+        originLabel,
+        destination: destName,
+        coordinates,
+        totalMeters,
+        estimatedMinutes,
+        steps: providedSteps,
+        routeSource = 'map-plot',
+      } = params;
       const now = Date.now();
-      const steps: RouteWaypoint[] = [];
+      const steps: RouteWaypoint[] =
+        Array.isArray(providedSteps) && providedSteps.length > 0
+          ? providedSteps
+          : [];
 
-      for (let i = 0; i < coordinates.length - 1; i++) {
-        const from = coordinates[i];
-        const to = coordinates[i + 1];
-        const segMeters = Math.max(5, Math.round(haversineDistanceMeters(from, to)));
-        const bearing = calculateBearingDegrees(from, to);
-        const dirText = cardinalFromBearing(bearing);
-        const isFinalLeg = i === coordinates.length - 2;
-        steps.push({
-          id: `map-step-${now}-${i + 1}`,
-          instruction: isFinalLeg
-            ? `Walk ${segMeters} meters ${dirText} (${bearing} degrees) to arrive at ${destName}.`
-            : `Walk ${segMeters} meters ${dirText} (${bearing} degrees) toward waypoint ${i + 2}.`,
-          distanceMeters: segMeters,
-          targetBearing: bearing,
-          landmarkCue: isFinalLeg
-            ? `Destination ${destName} saved on close-up street map.`
-            : `Pin ${i + 2} at ${to.lat.toFixed(4)}, ${to.lng.toFixed(4)}.`,
-          lat: to.lat,
-          lng: to.lng,
-        });
+      if (steps.length === 0) {
+        for (let i = 0; i < coordinates.length - 1; i++) {
+          const from = coordinates[i];
+          const to = coordinates[i + 1];
+          const segMeters = Math.max(5, Math.round(haversineDistanceMeters(from, to)));
+          const bearing = calculateBearingDegrees(from, to);
+          const dirText = cardinalFromBearing(bearing);
+          const isFinalLeg = i === coordinates.length - 2;
+          steps.push({
+            id: `map-step-${now}-${i + 1}`,
+            instruction: isFinalLeg
+              ? `Walk ${segMeters} meters ${dirText} (${bearing} degrees) to arrive at ${destName}.`
+              : `Walk ${segMeters} meters ${dirText} (${bearing} degrees) toward waypoint ${i + 2}.`,
+            distanceMeters: segMeters,
+            targetBearing: bearing,
+            landmarkCue: isFinalLeg
+              ? `Destination ${destName} saved on close-up street map.`
+              : `Pin ${i + 2} at ${to.lat.toFixed(4)}, ${to.lng.toFixed(4)}.`,
+            lat: from.lat,
+            lng: from.lng,
+            endLat: to.lat,
+            endLng: to.lng,
+          });
+        }
       }
 
       const distanceText =
@@ -1848,10 +1868,16 @@ export default function App() {
       const newRoute: SavedRoute = {
         id: `map-route-${now}`,
         name,
+        originLabel,
         destination: destName,
         totalDistanceText: distanceText,
-        estimatedMinutes: Math.max(1, Math.round(totalMeters / 75)),
+        estimatedMinutes:
+          typeof estimatedMinutes === 'number' && estimatedMinutes > 0
+            ? estimatedMinutes
+            : Math.max(1, Math.round(totalMeters / 75)),
         cachedOffline: true,
+        routeSource,
+        savedAt: now,
         coordinates,
         steps:
           steps.length > 0
@@ -1875,7 +1901,9 @@ export default function App() {
       setDestination(destName);
       audioEngine.playRecalibrationChime(audioSettings);
       speakMessage(
-        `Saved ${name} on the close-up map, ${distanceText} with ${steps.length} turn steps, cached offline. Step 1: ${newRoute.steps[0].instruction}`,
+        `Saved ${name} on the close-up map, ${distanceText} with ${newRoute.steps.length} turn steps${
+          routeSource === 'google-routes' ? ' and live Street View step images' : ''
+        }. Step 1: ${newRoute.steps[0].instruction}`,
         { urgent: false, logType: 'route' }
       );
     },

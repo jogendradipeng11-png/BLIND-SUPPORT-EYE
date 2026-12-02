@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   AlertTriangle,
   ArrowDownLeft,
@@ -39,7 +39,6 @@ import type {
   ModelRuntimeStatus,
   OfflineMapRegion,
   PathDirection,
-  RouteCoordinate,
   SavedRoute,
   SpatialZone,
   VisionAnalysisResult,
@@ -49,6 +48,8 @@ import { OfflineMapRegionPanel } from './OfflineMapRegionPanel';
 import { LocationMemoryPanel } from './LocationMemoryPanel';
 import { ModelHubPanel } from './ModelHubPanel';
 import { PWAInstallButton } from './PWAInstallButton';
+import { StepStreetViewCard } from './StepStreetViewCard';
+import type { SaveMapRoutePayload } from './InteractiveStreetMap';
 import { SUPPORTED_LANGUAGES } from '../lib/languages';
 import type { WebCachedModelStatus } from '../lib/localWebCacheModels';
 
@@ -106,12 +107,7 @@ interface SurroundingsPanelProps {
   }) => void;
   onDeleteRegion: (region: OfflineMapRegion) => void;
   onSelectRegionForOfflineUse: (region: OfflineMapRegion) => void;
-  onSaveMapRoute: (params: {
-    name: string;
-    destination: string;
-    coordinates: RouteCoordinate[];
-    totalMeters: number;
-  }) => void;
+  onSaveMapRoute: (params: SaveMapRoutePayload) => void;
   onSearchMapsGrounding: (query: string, lat?: number, lng?: number) => void;
   onRequestCurrentGps: () => void;
   // 62-model hub & Web-Cache offline models
@@ -229,6 +225,26 @@ export function SurroundingsPanel({
   const [zoneFilter, setZoneFilter] = useState<'all' | SpatialZone>('all');
   const [newRouteName, setNewRouteName] = useState('');
   const [newRouteNotes, setNewRouteNotes] = useState('');
+  const [googleMapsEnabled, setGoogleMapsEnabled] = useState<boolean>(
+    Boolean((import.meta.env.VITE_GOOGLE_MAPS_API_KEY || '').trim())
+  );
+
+  useEffect(() => {
+    let cancelled = false;
+    fetch('/api/maps/config')
+      .then((res) => res.json())
+      .then((data: { googleMapsEnabled?: boolean }) => {
+        if (!cancelled && typeof data.googleMapsEnabled === 'boolean') {
+          setGoogleMapsEnabled(data.googleMapsEnabled);
+        }
+      })
+      .catch(() => {
+        // ignore
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   const directionMeta = getSideDirectionMeta(analysis?.safestPathDirection ?? 'straight');
   const DirectionIcon = directionMeta.Icon;
@@ -674,9 +690,9 @@ export function SurroundingsPanel({
               </div>
             )}
 
-            {/* Active Route Step Banner with Auto-Save on Completion */}
+            {/* Active Route Step Banner with Real Street View Photo & Auto-Save on Completion */}
             {activeRoute && currentStep && (
-              <div className="p-5 space-y-2.5">
+              <div className="p-5 space-y-3">
                 <div className="flex items-center justify-between gap-2">
                   <h2 className="font-display text-sm font-bold text-stone-950 dark:text-stone-50">
                     Route Step {activeStepIndex + 1} of {activeRoute.steps.length}
@@ -685,12 +701,28 @@ export function SurroundingsPanel({
                     {currentStep.distanceMeters}m · {currentStep.targetBearing}°
                   </span>
                 </div>
-                <p className="text-sm leading-relaxed text-stone-800 dark:text-stone-200">
-                  {currentStep.instruction}
-                </p>
-                <p className="text-xs text-stone-600 dark:text-stone-400">
-                  Landmark cue: {currentStep.landmarkCue}
-                </p>
+
+                {typeof currentStep.lat === 'number' && typeof currentStep.lng === 'number' ? (
+                  <StepStreetViewCard
+                    step={currentStep}
+                    stepNumber={activeStepIndex + 1}
+                    totalSteps={activeRoute.steps.length}
+                    googleMapsEnabled={googleMapsEnabled}
+                    offlineMode={offlineMode}
+                    compact={true}
+                    onSpeakText={onSpeakText}
+                  />
+                ) : (
+                  <>
+                    <p className="text-sm leading-relaxed text-stone-800 dark:text-stone-200">
+                      {currentStep.instruction}
+                    </p>
+                    <p className="text-xs text-stone-600 dark:text-stone-400">
+                      Landmark cue: {currentStep.landmarkCue}
+                    </p>
+                  </>
+                )}
+
                 <div className="flex items-center gap-2 pt-1">
                   <button
                     type="button"
@@ -1033,6 +1065,7 @@ export function SurroundingsPanel({
               <>
                 <OfflineMapRegionPanel
                   offlineMode={offlineMode}
+                  languageCode={audioSettings.languageCode}
                   gpsLatitude={gpsLatitude}
                   gpsLongitude={gpsLongitude}
                   compassHeading={compassHeading}
