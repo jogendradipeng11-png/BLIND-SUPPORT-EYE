@@ -672,6 +672,82 @@ const HELP_ASSIST_SCHEMA = {
   required: ['reassuranceSpoken', 'locationDescriptionForCaregiver', 'immediateSafetyAction'],
 };
 
+const VOICE_ORCHESTRATE_SCHEMA = {
+  type: Type.OBJECT,
+  properties: {
+    action: {
+      type: Type.STRING,
+      enum: [
+        'scan_path',
+        'start_guidance',
+        'stop_guidance',
+        'lens_inspect',
+        'recalibrate',
+        'where_am_i',
+        'save_place',
+        'open_memory',
+        'set_destination',
+        'read_all_objects',
+        'toggle_offline',
+        'ask_help',
+        'complete_route',
+        'next_step',
+        'prev_step',
+        'repeat_step',
+        'switch_language',
+        'start_camera',
+        'flip_camera',
+        'open_tab',
+        'cache_offline_model',
+        'explain_buttons',
+        'answer_camera',
+        'none',
+      ],
+      description:
+        'Exact app action or button to trigger for the blind user. Use "answer_camera" when the user asks a visual question about what is in front of them and your spokenResponse directly answers it using the camera frame.',
+    },
+    actionTarget: {
+      type: Type.STRING,
+      description:
+        'Optional parameter for the action: destination name (set_destination), place name (save_place / open_memory), language name or BCP-47 code (switch_language), tab name "guidance"|"objects"|"routes"|"audio" (open_tab), or "offline"|"online"|"toggle" (toggle_offline). Empty string if unused.',
+    },
+    actionSummary: {
+      type: Type.STRING,
+      description:
+        'Short 2 to 6 word status label describing what AI is executing (e.g. "Scanning path ahead", "Reading signs with Lens", "Explaining app buttons").',
+    },
+    spokenResponse: {
+      type: Type.STRING,
+      description:
+        'Warm, fast, crystal-clear Gemini-Voice spoken reply strictly in the requested language. If answering a camera question or giving walking guidance, clearly tell the user what is on their left, straight ahead, and right with immediate turn/step instructions. Keep under 3 short sentences for fast blind support.',
+    },
+    urgentInstruction: {
+      type: Type.STRING,
+      description:
+        'Optional short 6 to 16 word walking direction cue in the requested language derived from the camera frame (e.g. "Clear ahead, doorway 3 steps forward on your slight left"). Empty string if not a visual/navigation cue.',
+    },
+    safestPathDirection: {
+      type: Type.STRING,
+      enum: ['straight', 'slight_left', 'slight_right', 'turn_left', 'turn_right', 'stop'],
+      description: 'Immediate walking vector if visible in the camera frame; default "straight".',
+    },
+    environmentType: {
+      type: Type.STRING,
+      enum: ['indoor', 'outdoor'],
+      description: 'Whether the camera view or place is indoor or outdoor.',
+    },
+  },
+  required: [
+    'action',
+    'actionTarget',
+    'actionSummary',
+    'spokenResponse',
+    'urgentInstruction',
+    'safestPathDirection',
+    'environmentType',
+  ],
+};
+
 async function startServer() {
   const app = express();
   app.use(express.json({ limit: '15mb' }));
@@ -1124,6 +1200,104 @@ async function startServer() {
       res.json({
         ...parsed,
         assistedAt: Date.now(),
+      });
+    } catch (err) {
+      const { status, message } = getFriendlyApiError(err);
+      res.status(status).json({ error: message });
+    }
+  });
+
+  // Gemini-Voice Style Full AI Voice Assistant & Button/Instruction Orchestrator
+  app.post('/api/voice/orchestrate', async (req, res) => {
+    try {
+      const {
+        transcript = '',
+        imageBase64,
+        mimeType = 'image/jpeg',
+        destination = '',
+        offlineMode = false,
+        isGuidanceActive = false,
+        activeSection = 'guidance',
+        cameraMode = 'sample',
+        headingDegrees = null,
+        language: requestedLanguage,
+        model: requestedModel,
+        autoFailover = true,
+        savedPlacesSummary = [],
+        savedRoutesSummary = [],
+      } = req.body ?? {};
+
+      if (!transcript || typeof transcript !== 'string' || !transcript.trim()) {
+        res.status(400).json({ error: 'Missing spoken transcript.' });
+        return;
+      }
+
+      const languageName = resolveLanguageName(requestedLanguage);
+      const cleanedBase64 =
+        imageBase64 && typeof imageBase64 === 'string'
+          ? imageBase64.replace(/^data:image\/[a-zA-Z0-9.+-]+;base64,/, '')
+          : undefined;
+
+      const appStateSummary = JSON.stringify({
+        destination: destination || 'none',
+        offlineMode: Boolean(offlineMode),
+        isGuidanceActive: Boolean(isGuidanceActive),
+        activeSection,
+        cameraMode,
+        headingDegrees: headingDegrees ?? 'unknown',
+        savedPlaces: Array.isArray(savedPlacesSummary) ? savedPlacesSummary.slice(0, 10) : [],
+        savedRoutes: Array.isArray(savedRoutesSummary) ? savedRoutesSummary.slice(0, 8) : [],
+      });
+
+      const { data: parsed, modelUsed, providerUsed } =
+        await generateStructuredWithMultiProviderFailover({
+          requestedModel,
+          autoFailover: autoFailover !== false,
+          imageBase64: cleanedBase64,
+          mimeType,
+          systemInstruction: `You are ClearWay Voice AI (like Gemini Voice / Jarvis), a warm, super-fast, hands-free voice companion built specifically for blind and visually impaired users. You can SEE through their live camera AND press/operate EVERY button and feature in ClearWay for them so they never have to struggle finding buttons!
+
+Available app actions you can trigger immediately:
+- scan_path: Scan live camera path & obstacles right now
+- start_guidance: Start continuous live walking guidance
+- stop_guidance: Pause continuous guidance / stop speaking
+- lens_inspect: Read signs, labels, menus, doors, or text verbatim with Lens
+- recalibrate: Recalibrate compass & spatial navigation precision
+- where_am_i: Check Location Memory to tell the user exactly where they are standing (indoor/outdoor)
+- save_place: Save current spot to Location Memory (set actionTarget = place name)
+- open_memory: Open and guide to a saved indoor/outdoor place (set actionTarget = place name)
+- set_destination: Set destination and load route / walking guidance (set actionTarget = destination name)
+- read_all_objects: Read every visible object on left, ahead, and right
+- toggle_offline: Switch offline or online mode (actionTarget = "offline", "online", or "toggle")
+- ask_help: Open calm Ask for Help orientation & emergency support
+- complete_route: Mark current route complete and auto-save it
+- next_step / prev_step / repeat_step: Step through active route directions
+- switch_language: Change speaking & listening language (actionTarget = language name or code e.g. "Hindi", "Spanish", "Tamil")
+- start_camera: Start live rear/front camera feed
+- flip_camera: Switch between rear and front camera lens
+- open_tab: Open side panel tab (actionTarget = "guidance", "objects", "routes", or "audio")
+- cache_offline_model: Download Web-Cache offline neural vision model
+- explain_buttons: Read out a friendly, fast spoken guide of every button and voice command
+- answer_camera: Directly answer the user's question about what is visible in the live camera frame right now (describe left, ahead, right and exact turn/step guidance in spokenResponse!)
+- none: General helpful spoken answer without pressing a button
+
+Rules:
+1. Respond strictly in ${languageName}.
+2. Keep spokenResponse super crisp, reassuring, and fast (1 to 3 short sentences max) so a blind user gets immediate guidance without waiting.
+3. If the user asks what is in front of them, if it is safe to walk, which way to turn, or describes a visual check, choose "answer_camera" and give exact left/ahead/right spatial instructions directly from the attached camera image!
+4. If the user asks to press/do any button or feature (even phrased casually in any language, e.g., "check obstacles", "read that board", "turn on camera", "go offline", "what buttons are here", "save this room as kitchen", "next turn", "guide me to pharmacy"), choose the exact matching action and confirm it naturally in spokenResponse.`,
+          userPrompt: `User just spoke: "${transcript.trim()}"\nCurrent app state: ${appStateSummary}\nRespond strictly in ${languageName}. Decide the exact action to execute and provide a clear, fast spokenResponse${
+            cleanedBase64 ? ' using the live camera image attached.' : '.'
+          }`,
+          geminiSchema: VOICE_ORCHESTRATE_SCHEMA,
+          jsonKeysHint:
+            'action, actionTarget, actionSummary, spokenResponse, urgentInstruction, safestPathDirection ("straight"|"slight_left"|"slight_right"|"turn_left"|"turn_right"|"stop"), environmentType ("indoor"|"outdoor")',
+        });
+
+      res.json({
+        ...parsed,
+        orchestratedAt: Date.now(),
+        modelUsed: `${providerUsed.toUpperCase()}: ${modelUsed}`,
       });
     } catch (err) {
       const { status, message } = getFriendlyApiError(err);

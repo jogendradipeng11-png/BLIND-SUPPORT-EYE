@@ -1,23 +1,32 @@
 import {
+  AudioLines,
   Compass,
   Focus,
+  HelpCircle,
   LifeBuoy,
   Mic,
   MicOff,
   ScanEye,
+  Sparkles,
   Wifi,
   WifiOff,
 } from 'lucide-react';
 
 interface GuidanceControlsBarProps {
   isListening: boolean;
+  handsFreeVoice: boolean;
+  isVoiceOrchestrating: boolean;
+  isAssistantSpeaking: boolean;
+  lastAiActionLabel: string | null;
   voiceSupported: boolean;
   transcriptPreview: string;
   isScanning: boolean;
   isLensInspecting: boolean;
   offlineMode: boolean;
   isCalibrating: boolean;
+  onToggleHandsFreeVoice: () => void;
   onToggleVoiceCommand: () => void;
+  onExplainAllButtons: () => void;
   onScanNow: () => void;
   onLensInspect: () => void;
   onRecalibrate: () => void;
@@ -27,13 +36,19 @@ interface GuidanceControlsBarProps {
 
 export function GuidanceControlsBar({
   isListening,
+  handsFreeVoice,
+  isVoiceOrchestrating,
+  isAssistantSpeaking,
+  lastAiActionLabel,
   voiceSupported,
   transcriptPreview,
   isScanning,
   isLensInspecting,
   offlineMode,
   isCalibrating,
+  onToggleHandsFreeVoice,
   onToggleVoiceCommand,
+  onExplainAllButtons,
   onScanNow,
   onLensInspect,
   onRecalibrate,
@@ -41,22 +56,52 @@ export function GuidanceControlsBar({
   onAskForHelp,
 }: GuidanceControlsBarProps) {
   return (
-    <section aria-label="Primary Voice, Lens, and Navigation Controls" className="space-y-3">
-      <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
-        {/* Voice Command Button */}
+    <section aria-label="Primary Voice, AI Assistant, Lens, and Navigation Controls" className="space-y-3">
+      {/* Top Hero Voice Bar: Hands-Free Gemini-Style Voice + 1-Tap Say Command */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+        <button
+          type="button"
+          onClick={onToggleHandsFreeVoice}
+          aria-pressed={handsFreeVoice}
+          aria-label={
+            handsFreeVoice
+              ? 'Turn off Hands-Free AI Voice Assistant. Currently listening continuously like Gemini Voice.'
+              : 'Turn on Hands-Free AI Voice Assistant. Speak naturally anytime to control every button, check the camera, and hear instructions automatically.'
+          }
+          className={`flex min-h-[60px] items-center justify-center gap-2.5 rounded-2xl px-4 py-3 text-sm font-extrabold transition-all active:scale-[0.98] cursor-pointer ${
+            handsFreeVoice
+              ? 'bg-emerald-500 text-stone-950 shadow-[0_0_24px_rgba(16,185,129,0.35)] hover:bg-emerald-400'
+              : 'bg-amber-400 text-stone-950 hover:bg-amber-300'
+          }`}
+        >
+          <AudioLines
+            className={`h-5 w-5 shrink-0 ${handsFreeVoice && isListening ? 'animate-pulse' : ''}`}
+            aria-hidden="true"
+          />
+          <span className="truncate">
+            {handsFreeVoice
+              ? isAssistantSpeaking
+                ? 'Hands-Free: AI Speaking...'
+                : isVoiceOrchestrating
+                  ? 'Hands-Free: Checking...'
+                  : 'Hands-Free AI Voice: ON'
+              : 'Start Hands-Free AI Voice'}
+          </span>
+        </button>
+
         <button
           type="button"
           onClick={onToggleVoiceCommand}
           aria-pressed={isListening}
           aria-label={
             isListening
-              ? 'Stop listening for voice command'
-              : 'Speak destination, read signs, or ask camera a question'
+              ? 'Stop listening right now'
+              : 'Tap to speak one voice command, ask about the camera, or press any button by voice'
           }
-          className={`flex min-h-[56px] items-center justify-center gap-2 rounded-2xl px-4 py-3 text-sm font-bold transition-transform active:scale-[0.98] whitespace-nowrap cursor-pointer ${
+          className={`flex min-h-[60px] items-center justify-center gap-2 rounded-2xl border px-4 py-3 text-sm font-bold transition-transform active:scale-[0.98] whitespace-nowrap cursor-pointer ${
             isListening
-              ? 'bg-red-600 text-white hover:bg-red-500'
-              : 'bg-amber-400 text-stone-950 hover:bg-amber-300'
+              ? 'border-red-500 bg-red-600 text-white hover:bg-red-500'
+              : 'border-stone-300 bg-white text-stone-950 hover:bg-stone-100 dark:border-white/15 dark:bg-[#13171E] dark:text-stone-50 dark:hover:bg-[#1B212B]'
           }`}
         >
           {isListening ? (
@@ -66,19 +111,61 @@ export function GuidanceControlsBar({
             </>
           ) : (
             <>
-              <Mic className="h-5 w-5 shrink-0" aria-hidden="true" />
-              <span>{voiceSupported ? 'Say Command' : 'Voice Input'}</span>
+              <Mic className="h-5 w-5 shrink-0 text-amber-500 dark:text-amber-400" aria-hidden="true" />
+              <span>{voiceSupported ? 'Tap & Speak Now' : 'Voice Input'}</span>
             </>
           )}
         </button>
+      </div>
 
+      {/* Live Speech Transcript & AI Button Action Confirmation Strip */}
+      {(isListening || handsFreeVoice || isVoiceOrchestrating || transcriptPreview || lastAiActionLabel) && (
+        <div
+          role="status"
+          aria-live="polite"
+          className={`flex flex-wrap items-center justify-between gap-2 rounded-xl border px-4 py-2.5 text-xs sm:text-sm ${
+            handsFreeVoice
+              ? 'border-emerald-500/45 bg-emerald-500/10 text-emerald-950 dark:text-emerald-100'
+              : 'border-amber-400/45 bg-amber-50 text-stone-900 dark:bg-amber-400/10 dark:text-amber-100'
+          }`}
+        >
+          <div className="flex min-w-0 flex-1 items-center gap-2">
+            <Sparkles
+              className={`h-4 w-4 shrink-0 ${
+                handsFreeVoice ? 'text-emerald-600 dark:text-emerald-400' : 'text-amber-500 dark:text-amber-400'
+              } ${isVoiceOrchestrating ? 'animate-spin' : ''}`}
+              aria-hidden="true"
+            />
+            <p className="truncate font-medium">
+              {isVoiceOrchestrating
+                ? `AI checking & handling: "${transcriptPreview}"...`
+                : isListening
+                  ? transcriptPreview
+                    ? `Hearing: "${transcriptPreview}"`
+                    : 'Listening... Just speak naturally: "What is ahead?", "Read signs", "Where am I?", "Explain buttons", or any command.'
+                  : transcriptPreview
+                    ? `You said: "${transcriptPreview}"`
+                    : 'Hands-Free AI Voice ready — speak anytime to control every button & check your camera.'}
+            </p>
+          </div>
+          {lastAiActionLabel && (
+            <span className="shrink-0 font-mono text-[11px] font-bold uppercase tracking-wide text-emerald-700 dark:text-emerald-300">
+              AI: {lastAiActionLabel}
+            </span>
+          )}
+        </div>
+      )}
+
+      {/* Tactile Quick Action Buttons (Every button can also be triggered by speaking!) */}
+      <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
         {/* Scan Surroundings Now */}
         <button
           type="button"
           onClick={onScanNow}
           disabled={isScanning}
           aria-busy={isScanning}
-          className="flex min-h-[56px] items-center justify-center gap-2 rounded-2xl border border-stone-300 bg-white px-4 py-3 text-sm font-bold text-stone-950 hover:bg-stone-100 disabled:opacity-60 dark:border-white/15 dark:bg-[#13171E] dark:text-stone-50 dark:hover:bg-[#1B212B] transition-transform active:scale-[0.98] whitespace-nowrap cursor-pointer"
+          aria-label="Scan Path: check obstacles left, ahead, and right and speak safe direction"
+          className="flex min-h-[54px] items-center justify-center gap-2 rounded-2xl border border-stone-300 bg-white px-3.5 py-3 text-sm font-bold text-stone-950 hover:bg-stone-100 disabled:opacity-60 dark:border-white/15 dark:bg-[#13171E] dark:text-stone-50 dark:hover:bg-[#1B212B] transition-transform active:scale-[0.98] whitespace-nowrap cursor-pointer"
         >
           <ScanEye
             className={`h-5 w-5 shrink-0 text-amber-500 dark:text-amber-400 ${isScanning ? 'animate-spin' : ''}`}
@@ -93,8 +180,8 @@ export function GuidanceControlsBar({
           onClick={onLensInspect}
           disabled={isLensInspecting}
           aria-busy={isLensInspecting}
-          aria-label="Lens Inspect live camera view to read signs, labels, and identify landmarks"
-          className="flex min-h-[56px] items-center justify-center gap-2 rounded-2xl border border-stone-300 bg-white px-4 py-3 text-sm font-bold text-stone-950 hover:bg-stone-100 disabled:opacity-60 dark:border-white/15 dark:bg-[#13171E] dark:text-stone-50 dark:hover:bg-[#1B212B] transition-transform active:scale-[0.98] whitespace-nowrap cursor-pointer"
+          aria-label="Lens Inspect: read signs, labels, text, and landmarks in front of camera"
+          className="flex min-h-[54px] items-center justify-center gap-2 rounded-2xl border border-stone-300 bg-white px-3.5 py-3 text-sm font-bold text-stone-950 hover:bg-stone-100 disabled:opacity-60 dark:border-white/15 dark:bg-[#13171E] dark:text-stone-50 dark:hover:bg-[#1B212B] transition-transform active:scale-[0.98] whitespace-nowrap cursor-pointer"
         >
           <Focus
             className={`h-5 w-5 shrink-0 text-amber-500 dark:text-amber-400 ${isLensInspecting ? 'animate-spin' : ''}`}
@@ -108,8 +195,8 @@ export function GuidanceControlsBar({
           type="button"
           onClick={onRecalibrate}
           aria-busy={isCalibrating}
-          aria-label="Recalibrate navigation compass and spatial precision"
-          className="flex min-h-[56px] items-center justify-center gap-2 rounded-2xl border border-stone-300 bg-white px-4 py-3 text-sm font-bold text-stone-950 hover:bg-stone-100 dark:border-white/15 dark:bg-[#13171E] dark:text-stone-50 dark:hover:bg-[#1B212B] transition-transform active:scale-[0.98] whitespace-nowrap cursor-pointer"
+          aria-label="Recalibrate: lock compass direction and spatial precision"
+          className="flex min-h-[54px] items-center justify-center gap-2 rounded-2xl border border-stone-300 bg-white px-3.5 py-3 text-sm font-bold text-stone-950 hover:bg-stone-100 dark:border-white/15 dark:bg-[#13171E] dark:text-stone-50 dark:hover:bg-[#1B212B] transition-transform active:scale-[0.98] whitespace-nowrap cursor-pointer"
         >
           <Compass
             className={`h-5 w-5 shrink-0 text-amber-500 dark:text-amber-400 ${isCalibrating ? 'animate-spin' : ''}`}
@@ -124,7 +211,12 @@ export function GuidanceControlsBar({
           role="switch"
           aria-checked={offlineMode}
           onClick={onToggleOfflineMode}
-          className={`flex min-h-[56px] items-center justify-center gap-2 rounded-2xl border px-4 py-3 text-sm font-bold transition-transform active:scale-[0.98] whitespace-nowrap cursor-pointer ${
+          aria-label={
+            offlineMode
+              ? 'Offline Mode is on. Tap to switch back to Online AI Mode.'
+              : 'Online Mode is active. Tap to switch to Offline Local Model Mode.'
+          }
+          className={`flex min-h-[54px] items-center justify-center gap-2 rounded-2xl border px-3.5 py-3 text-sm font-bold transition-transform active:scale-[0.98] whitespace-nowrap cursor-pointer ${
             offlineMode
               ? 'border-amber-400 bg-amber-400/15 text-amber-900 dark:text-amber-300'
               : 'border-stone-300 bg-white text-stone-950 hover:bg-stone-100 dark:border-white/15 dark:bg-[#13171E] dark:text-stone-50 dark:hover:bg-[#1B212B]'
@@ -143,34 +235,28 @@ export function GuidanceControlsBar({
           )}
         </button>
 
+        {/* Speak All Button Instructions */}
+        <button
+          type="button"
+          onClick={onExplainAllButtons}
+          aria-label="Explain All Buttons: hear a fast voice guide for every button and voice command"
+          className="flex min-h-[54px] items-center justify-center gap-2 rounded-2xl border border-stone-300 bg-white px-3.5 py-3 text-sm font-bold text-stone-950 hover:bg-stone-100 dark:border-white/15 dark:bg-[#13171E] dark:text-stone-50 dark:hover:bg-[#1B212B] transition-transform active:scale-[0.98] whitespace-nowrap cursor-pointer"
+        >
+          <HelpCircle className="h-5 w-5 shrink-0 text-amber-500 dark:text-amber-400" aria-hidden="true" />
+          <span>Guide Buttons</span>
+        </button>
+
         {/* Ask for Help Safety Support */}
         <button
           type="button"
           onClick={onAskForHelp}
-          aria-label="Ask for help: calm orientation guidance and caregiver location sharing"
-          className="flex min-h-[56px] items-center justify-center gap-2 rounded-2xl border border-red-500/50 bg-red-600/10 px-4 py-3 text-sm font-bold text-red-700 hover:bg-red-600/20 dark:border-red-400/50 dark:bg-red-500/15 dark:text-red-300 dark:hover:bg-red-500/25 transition-transform active:scale-[0.98] whitespace-nowrap cursor-pointer"
+          aria-label="Ask for Help: calm orientation guidance and caregiver location sharing"
+          className="flex min-h-[54px] items-center justify-center gap-2 rounded-2xl border border-red-500/50 bg-red-600/10 px-3.5 py-3 text-sm font-bold text-red-700 hover:bg-red-600/20 dark:border-red-400/50 dark:bg-red-500/15 dark:text-red-300 dark:hover:bg-red-500/25 transition-transform active:scale-[0.98] whitespace-nowrap cursor-pointer"
         >
           <LifeBuoy className="h-5 w-5 shrink-0" aria-hidden="true" />
           <span>Ask for Help</span>
         </button>
       </div>
-
-      {/* Live Speech Transcript Feedback Strip */}
-      {(isListening || transcriptPreview) && (
-        <div
-          role="status"
-          aria-live="polite"
-          className="flex items-center justify-between gap-3 rounded-xl border border-amber-400/40 bg-amber-50 px-4 py-2.5 text-sm text-stone-900 dark:bg-amber-400/10 dark:text-amber-100"
-        >
-          <p className="truncate font-medium">
-            {isListening
-              ? transcriptPreview
-                ? `Heard: "${transcriptPreview}"`
-                : 'Listening... Say "Take me to pharmacy", "Lens read signs", "Route finished", "Recalibrate", or "Help".'
-              : `Last voice command: "${transcriptPreview}"`}
-          </p>
-        </div>
-      )}
     </section>
   );
 }
