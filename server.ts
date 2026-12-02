@@ -9,13 +9,119 @@ const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT) || 3000;
 
-const FREE_VISION_MODELS = new Set(['gemini-4-hydrogen', 'gemini-3.1-flash-lite']);
+type CloudProvider = 'gemini' | 'groq' | 'xai' | 'nvidia';
 
-function resolveFreeVisionModel(requested?: unknown): string {
-  if (typeof requested === 'string' && FREE_VISION_MODELS.has(requested)) {
-    return requested;
+interface ServerModelEntry {
+  id: string;
+  provider: CloudProvider;
+  supportsVision: boolean;
+  priority: number;
+}
+
+const CLOUD_MODEL_ROUTING_TABLE: ServerModelEntry[] = [
+  // Google Gemini Free
+  { id: 'gemini-4-hydrogen', provider: 'gemini', supportsVision: true, priority: 1 },
+  { id: 'gemini-3.1-flash-lite', provider: 'gemini', supportsVision: true, priority: 2 },
+  // Groq Fast Cloud Vision & Text
+  { id: 'meta-llama/llama-4-scout-17b-16e-instruct', provider: 'groq', supportsVision: true, priority: 5 },
+  { id: 'meta-llama/llama-4-maverick-17b-128e-instruct', provider: 'groq', supportsVision: true, priority: 6 },
+  { id: 'llama-3.2-90b-vision-preview', provider: 'groq', supportsVision: true, priority: 7 },
+  { id: 'llama-3.2-11b-vision-preview', provider: 'groq', supportsVision: true, priority: 8 },
+  // xAI Grok Vision
+  { id: 'grok-2-vision-1212', provider: 'xai', supportsVision: true, priority: 10 },
+  { id: 'grok-2-vision-latest', provider: 'xai', supportsVision: true, priority: 11 },
+  { id: 'grok-vision-beta', provider: 'xai', supportsVision: true, priority: 12 },
+  // NVIDIA NIM Vision (14 vision models)
+  { id: 'meta/llama-4-scout-17b-16e-instruct', provider: 'nvidia', supportsVision: true, priority: 13 },
+  { id: 'meta/llama-4-maverick-17b-128e-instruct', provider: 'nvidia', supportsVision: true, priority: 14 },
+  { id: 'meta/llama-3.2-90b-vision-instruct', provider: 'nvidia', supportsVision: true, priority: 15 },
+  { id: 'meta/llama-3.2-11b-vision-instruct', provider: 'nvidia', supportsVision: true, priority: 16 },
+  { id: 'qwen/qwen2.5-vl-72b-instruct', provider: 'nvidia', supportsVision: true, priority: 17 },
+  { id: 'qwen/qwen2.5-vl-7b-instruct', provider: 'nvidia', supportsVision: true, priority: 18 },
+  { id: 'google/gemma-3-27b-it', provider: 'nvidia', supportsVision: true, priority: 19 },
+  { id: 'google/gemma-3-12b-it', provider: 'nvidia', supportsVision: true, priority: 20 },
+  { id: 'nvidia/llama-3.1-nemotron-nano-vl-8b-v1', provider: 'nvidia', supportsVision: true, priority: 21 },
+  { id: 'microsoft/phi-4-multimodal-instruct', provider: 'nvidia', supportsVision: true, priority: 22 },
+  { id: 'microsoft/phi-3.5-vision-instruct', provider: 'nvidia', supportsVision: true, priority: 23 },
+  { id: 'mistralai/pixtral-12b-2409', provider: 'nvidia', supportsVision: true, priority: 24 },
+  { id: 'nvidia/neva-22b', provider: 'nvidia', supportsVision: true, priority: 25 },
+  { id: 'google/paligemma', provider: 'nvidia', supportsVision: true, priority: 26 },
+  // Groq Text / Guidance models
+  { id: 'llama-3.3-70b-versatile', provider: 'groq', supportsVision: false, priority: 30 },
+  { id: 'llama-3.1-8b-instant', provider: 'groq', supportsVision: false, priority: 31 },
+  { id: 'gemma2-9b-it', provider: 'groq', supportsVision: false, priority: 32 },
+  { id: 'qwen-qwq-32b', provider: 'groq', supportsVision: false, priority: 33 },
+  { id: 'deepseek-r1-distill-llama-70b', provider: 'groq', supportsVision: false, priority: 34 },
+  { id: 'deepseek-r1-distill-qwen-32b', provider: 'groq', supportsVision: false, priority: 35 },
+  { id: 'mixtral-8x7b-32768', provider: 'groq', supportsVision: false, priority: 36 },
+  { id: 'llama3-70b-8192', provider: 'groq', supportsVision: false, priority: 37 },
+  { id: 'llama3-8b-8192', provider: 'groq', supportsVision: false, priority: 38 },
+  // xAI Grok Text / Guidance models
+  { id: 'grok-3-mini-fast', provider: 'xai', supportsVision: false, priority: 40 },
+  { id: 'grok-3-mini', provider: 'xai', supportsVision: false, priority: 41 },
+  { id: 'grok-3', provider: 'xai', supportsVision: false, priority: 42 },
+  { id: 'grok-2-latest', provider: 'xai', supportsVision: false, priority: 43 },
+  { id: 'grok-2-1212', provider: 'xai', supportsVision: false, priority: 44 },
+  // NVIDIA NIM Text / Guidance models (18)
+  { id: 'nvidia/llama-3.3-nemotron-super-49b-v1', provider: 'nvidia', supportsVision: false, priority: 55 },
+  { id: 'nvidia/llama-3.1-nemotron-70b-instruct', provider: 'nvidia', supportsVision: false, priority: 56 },
+  { id: 'nvidia/llama-3.1-nemotron-ultra-253b-v1', provider: 'nvidia', supportsVision: false, priority: 57 },
+  { id: 'nvidia/nemotron-mini-4b-instruct', provider: 'nvidia', supportsVision: false, priority: 58 },
+  { id: 'nvidia/nemotron-4-340b-instruct', provider: 'nvidia', supportsVision: false, priority: 59 },
+  { id: 'meta/llama-3.3-70b-instruct', provider: 'nvidia', supportsVision: false, priority: 60 },
+  { id: 'meta/llama-3.1-405b-instruct', provider: 'nvidia', supportsVision: false, priority: 61 },
+  { id: 'meta/llama-3.1-70b-instruct', provider: 'nvidia', supportsVision: false, priority: 62 },
+  { id: 'meta/llama-3.1-8b-instruct', provider: 'nvidia', supportsVision: false, priority: 63 },
+  { id: 'mistralai/mistral-large-2-instruct', provider: 'nvidia', supportsVision: false, priority: 64 },
+  { id: 'mistralai/mixtral-8x22b-instruct-v0.1', provider: 'nvidia', supportsVision: false, priority: 65 },
+  { id: 'mistralai/mixtral-8x7b-instruct-v0.1', provider: 'nvidia', supportsVision: false, priority: 66 },
+  { id: 'mistralai/mistral-7b-instruct-v0.3', provider: 'nvidia', supportsVision: false, priority: 67 },
+  { id: 'qwen/qwen2.5-72b-instruct', provider: 'nvidia', supportsVision: false, priority: 68 },
+  { id: 'qwen/qwen2.5-7b-instruct', provider: 'nvidia', supportsVision: false, priority: 69 },
+  { id: 'deepseek-ai/deepseek-r1', provider: 'nvidia', supportsVision: false, priority: 70 },
+  { id: 'deepseek-ai/deepseek-v3', provider: 'nvidia', supportsVision: false, priority: 71 },
+  { id: 'google/gemma-2-27b-it', provider: 'nvidia', supportsVision: false, priority: 72 },
+];
+
+const PROVIDER_ENDPOINTS: Record<Exclude<CloudProvider, 'gemini'>, { url: string; envVar: string }> = {
+  xai: { url: 'https://api.x.ai/v1/chat/completions', envVar: 'XAI_API_KEY' },
+  groq: { url: 'https://api.groq.com/openai/v1/chat/completions', envVar: 'GROQ_API_KEY' },
+  nvidia: { url: 'https://integrate.api.nvidia.com/v1/chat/completions', envVar: 'NVIDIA_API_KEY' },
+};
+
+// Runtime quota-cooldown tracker: automatically rotates away from quota-exhausted models
+const quotaCooldownUntil = new Map<string, number>();
+let lastAutoSelectedModel: string | null = null;
+let lastFailoverReason: string | null = null;
+
+function isProviderConfigured(provider: CloudProvider): boolean {
+  if (provider === 'gemini') return Boolean(process.env.GEMINI_API_KEY?.trim());
+  const keyName = PROVIDER_ENDPOINTS[provider].envVar;
+  return Boolean(process.env[keyName]?.trim());
+}
+
+function isModelOnCooldown(modelId: string): boolean {
+  const until = quotaCooldownUntil.get(modelId);
+  if (!until) return false;
+  if (Date.now() >= until) {
+    quotaCooldownUntil.delete(modelId);
+    return false;
   }
-  return 'gemini-4-hydrogen';
+  return true;
+}
+
+function markModelCooldown(modelId: string, err: unknown) {
+  const raw = err instanceof Error ? err.message : String(err);
+  const isQuota =
+    raw.includes('429') ||
+    raw.includes('RESOURCE_EXHAUSTED') ||
+    raw.toLowerCase().includes('quota') ||
+    raw.toLowerCase().includes('rate limit');
+  const durationMs = isQuota ? 90_000 : 30_000;
+  quotaCooldownUntil.set(modelId, Date.now() + durationMs);
+  lastFailoverReason = isQuota
+    ? `${modelId} quota reached — auto-switched to next available model`
+    : `${modelId} temporarily busy — auto-switched to next available model`;
 }
 
 function resolveLanguageName(requested?: unknown): string {
@@ -41,19 +147,21 @@ function getGeminiClient(): GoogleGenAI {
 }
 
 function isRetryableOverloadError(err: unknown): boolean {
-  const raw = err instanceof Error ? err.message : String(err);
+  const raw = (err instanceof Error ? err.message : String(err)).toLowerCase();
   return (
     raw.includes('503') ||
-    raw.includes('UNAVAILABLE') ||
+    raw.includes('unavailable') ||
     raw.includes('high demand') ||
     raw.includes('overloaded') ||
     raw.includes('429') ||
-    raw.includes('RESOURCE_EXHAUSTED')
+    raw.includes('resource_exhausted') ||
+    raw.includes('quota') ||
+    raw.includes('rate limit') ||
+    raw.includes('402') ||
+    raw.includes('502') ||
+    raw.includes('504') ||
+    raw.includes('timeout')
   );
-}
-
-function getBackupFreeModel(primary: string): string {
-  return primary === 'gemini-4-hydrogen' ? 'gemini-3.1-flash-lite' : 'gemini-4-hydrogen';
 }
 
 function getThinkingLevelForModel(modelName: string): ThinkingLevel {
@@ -64,63 +172,262 @@ async function sleep(ms: number): Promise<void> {
   await new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-async function generateWithFreeModelFallback(
-  ai: GoogleGenAI,
+function extractJsonObject(raw: string): Record<string, unknown> {
+  const cleaned = raw
+    .trim()
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+  try {
+    return JSON.parse(cleaned) as Record<string, unknown>;
+  } catch {
+    const start = cleaned.indexOf('{');
+    const end = cleaned.lastIndexOf('}');
+    if (start >= 0 && end > start) {
+      return JSON.parse(cleaned.slice(start, end + 1)) as Record<string, unknown>;
+    }
+    throw new Error('Model returned non-JSON response.');
+  }
+}
+
+async function callOpenAICompatibleProvider(options: {
+  provider: Exclude<CloudProvider, 'gemini'>;
+  modelId: string;
+  systemInstruction: string;
+  userPrompt: string;
+  imageBase64?: string;
+  mimeType?: string;
+  jsonKeysHint?: string;
+}): Promise<string> {
+  const endpoint = PROVIDER_ENDPOINTS[options.provider];
+  const apiKey = process.env[endpoint.envVar]?.trim();
+  if (!apiKey) {
+    throw new Error(`${endpoint.envVar} is not configured.`);
+  }
+
+  const userContent: Array<
+    { type: 'text'; text: string } | { type: 'image_url'; image_url: { url: string } }
+  > = [];
+
+  if (options.imageBase64) {
+    userContent.push({
+      type: 'image_url',
+      image_url: {
+        url: `data:${options.mimeType || 'image/jpeg'};base64,${options.imageBase64}`,
+      },
+    });
+  }
+
+  userContent.push({
+    type: 'text',
+    text: options.jsonKeysHint
+      ? `${options.userPrompt}\n\nRespond ONLY with a valid JSON object matching these exact keys: ${options.jsonKeysHint}. No markdown fences.`
+      : options.userPrompt,
+  });
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 16_000);
+
+  try {
+    const res = await fetch(endpoint.url, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${apiKey}`,
+      },
+      body: JSON.stringify({
+        model: options.modelId,
+        messages: [
+          { role: 'system', content: options.systemInstruction },
+          {
+            role: 'user',
+            content: options.imageBase64 ? userContent : userContent[0].type === 'text' ? userContent[0].text : options.userPrompt,
+          },
+        ],
+        max_tokens: 1024,
+        temperature: 0.2,
+      }),
+      signal: controller.signal,
+    });
+
+    if (!res.ok) {
+      const errText = await res.text().catch(() => '');
+      throw new Error(`${options.provider.toUpperCase()} HTTP ${res.status}: ${errText.slice(0, 260)}`);
+    }
+
+    const payload = (await res.json()) as {
+      choices?: Array<{ message?: { content?: string } }>;
+    };
+    const content = payload.choices?.[0]?.message?.content;
+    if (!content) {
+      throw new Error(`${options.provider.toUpperCase()} returned empty content.`);
+    }
+    return content;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+function buildFailoverCandidateList(
   requestedModel: unknown,
-  buildParams: (modelName: string, thinkingLevel: ThinkingLevel) => Parameters<GoogleGenAI['models']['generateContent']>[0]
-) {
-  const primary = resolveFreeVisionModel(requestedModel);
-  const backup = getBackupFreeModel(primary);
-  const attempts: Array<{ model: string; delayMs: number }> = [
-    { model: primary, delayMs: 0 },
-    { model: backup, delayMs: 350 },
-    { model: backup, delayMs: 850 },
-  ];
+  requireVision: boolean,
+  autoFailover = true
+): ServerModelEntry[] {
+  const pool = CLOUD_MODEL_ROUTING_TABLE.filter(
+    (m) => (!requireVision || m.supportsVision) && isProviderConfigured(m.provider)
+  ).sort((a, b) => a.priority - b.priority);
+
+  const requestedId =
+    typeof requestedModel === 'string' && requestedModel.trim() && requestedModel !== 'auto'
+      ? requestedModel.trim()
+      : null;
+
+  const preferred = requestedId ? pool.find((m) => m.id === requestedId) : undefined;
+  const healthyRest = pool.filter((m) => m.id !== preferred?.id && !isModelOnCooldown(m.id));
+  const cooledRest = pool.filter((m) => m.id !== preferred?.id && isModelOnCooldown(m.id));
+
+  if (!autoFailover && preferred) {
+    return [preferred];
+  }
+
+  const ordered: ServerModelEntry[] = [];
+  if (preferred && !isModelOnCooldown(preferred.id)) {
+    ordered.push(preferred);
+  }
+  ordered.push(...healthyRest);
+  if (preferred && isModelOnCooldown(preferred.id)) {
+    ordered.push(preferred);
+  }
+  ordered.push(...cooledRest);
+
+  return ordered.slice(0, 8);
+}
+
+async function generateStructuredWithMultiProviderFailover(options: {
+  requestedModel: unknown;
+  autoFailover?: boolean;
+  systemInstruction: string;
+  userPrompt: string;
+  imageBase64?: string;
+  mimeType?: string;
+  geminiSchema: Record<string, unknown>;
+  jsonKeysHint: string;
+}): Promise<{ data: Record<string, unknown>; modelUsed: string; providerUsed: CloudProvider }> {
+  const requireVision = Boolean(options.imageBase64);
+  const candidates = buildFailoverCandidateList(
+    options.requestedModel,
+    requireVision,
+    options.autoFailover !== false
+  );
+
+  if (candidates.length === 0) {
+    throw new Error(
+      'No cloud AI provider keys are configured (GEMINI_API_KEY, GROQ_API_KEY, XAI_API_KEY, or NVIDIA_API_KEY). Local Web-Cached Offline Models are ready to guide you.'
+    );
+  }
 
   let lastError: unknown;
-  for (const attempt of attempts) {
-    if (attempt.delayMs > 0) {
-      await sleep(attempt.delayMs);
+  for (let i = 0; i < candidates.length; i++) {
+    const candidate = candidates[i];
+    if (i > 0) {
+      await sleep(220);
     }
+
     try {
-      const response = await ai.models.generateContent(
-        buildParams(attempt.model, getThinkingLevelForModel(attempt.model))
-      );
-      return { response, modelUsed: attempt.model };
+      if (candidate.provider === 'gemini') {
+        const ai = getGeminiClient();
+        const parts: Array<
+          { inlineData: { mimeType: string; data: string } } | { text: string }
+        > = [];
+        if (options.imageBase64) {
+          parts.push({
+            inlineData: {
+              mimeType: options.mimeType || 'image/jpeg',
+              data: options.imageBase64,
+            },
+          });
+        }
+        parts.push({ text: options.userPrompt });
+
+        const response = await ai.models.generateContent({
+          model: candidate.id,
+          contents: { parts },
+          config: {
+            systemInstruction: options.systemInstruction,
+            responseMimeType: 'application/json',
+            responseSchema: options.geminiSchema,
+            thinkingConfig: { thinkingLevel: getThinkingLevelForModel(candidate.id) },
+          },
+        });
+
+        const parsed = extractJsonObject(response.text ?? '');
+        lastAutoSelectedModel = candidate.id;
+        return { data: parsed, modelUsed: candidate.id, providerUsed: 'gemini' };
+      }
+
+      const rawText = await callOpenAICompatibleProvider({
+        provider: candidate.provider,
+        modelId: candidate.id,
+        systemInstruction: options.systemInstruction,
+        userPrompt: options.userPrompt,
+        imageBase64: options.imageBase64,
+        mimeType: options.mimeType,
+        jsonKeysHint: options.jsonKeysHint,
+      });
+
+      const parsed = extractJsonObject(rawText);
+      lastAutoSelectedModel = candidate.id;
+      return { data: parsed, modelUsed: candidate.id, providerUsed: candidate.provider };
     } catch (err) {
       lastError = err;
-      if (!isRetryableOverloadError(err)) {
-        throw err;
+      if (isRetryableOverloadError(err)) {
+        markModelCooldown(candidate.id, err);
+        continue;
       }
+      // If a non-Gemini model fails with invalid model/400/404, continue failing over to healthy providers
+      if (candidate.provider !== 'gemini') {
+        markModelCooldown(candidate.id, err);
+        continue;
+      }
+      throw err;
     }
   }
+
   throw lastError;
 }
 
 function getFriendlyApiError(err: unknown): { status: number; message: string } {
   const raw = err instanceof Error ? err.message : String(err);
-  if (raw.includes('GEMINI_API_KEY')) {
+  if (raw.includes('GEMINI_API_KEY') || raw.includes('No cloud AI provider keys')) {
     return {
       status: 503,
-      message: 'Gemini API key is missing. Add GEMINI_API_KEY in your environment or use Offline Mode.',
+      message:
+        'Cloud API keys are not configured. Set GEMINI_API_KEY (or GROQ_API_KEY / XAI_API_KEY / NVIDIA_API_KEY) in environment variables, or use Local Web-Cached Offline Models.',
     };
   }
   if (raw.includes('403') || raw.includes('PERMISSION_DENIED') || raw.includes('API_KEY_INVALID')) {
     return {
       status: 403,
-      message: 'API key permission error. Please check your Gemini API key in Settings > Secrets.',
+      message: 'API key permission error. Please verify your provider API key in Environment Variables.',
     };
   }
-  if (raw.includes('503') || raw.includes('UNAVAILABLE') || raw.includes('high demand') || raw.includes('overloaded')) {
+  if (
+    raw.includes('503') ||
+    raw.includes('UNAVAILABLE') ||
+    raw.includes('high demand') ||
+    raw.includes('overloaded')
+  ) {
     return {
       status: 503,
-      message: 'Cloud AI models are experiencing temporary high demand. Retry in a moment or use Offline Mode for uninterrupted local guidance.',
+      message:
+        'Configured cloud models are temporarily busy. Automatic failover switched to Local Web-Cached Vision.',
     };
   }
-  if (raw.includes('429') || raw.includes('RESOURCE_EXHAUSTED')) {
+  if (raw.includes('429') || raw.includes('RESOURCE_EXHAUSTED') || raw.toLowerCase().includes('quota')) {
     return {
       status: 429,
-      message: 'Free tier rate limit reached. Wait a few seconds or switch to Offline Mode for uninterrupted local guidance.',
+      message:
+        'Configured cloud quotas are currently exhausted. Automatic failover switched to Local Web-Cached Vision.',
     };
   }
   return {
@@ -373,6 +680,28 @@ async function startServer() {
     res.json({ ok: true, timestamp: Date.now() });
   });
 
+  app.get('/api/models/status', (_req, res) => {
+    const now = Date.now();
+    const cooldownModelIds: string[] = [];
+    for (const [id, until] of quotaCooldownUntil.entries()) {
+      if (until > now) cooldownModelIds.push(id);
+      else quotaCooldownUntil.delete(id);
+    }
+    res.json({
+      totalModels: CLOUD_MODEL_ROUTING_TABLE.length + 7, // 55 routing + TTS + 6 local web-cache
+      providers: {
+        gemini: isProviderConfigured('gemini'),
+        xai: isProviderConfigured('xai'),
+        groq: isProviderConfigured('groq'),
+        nvidia: isProviderConfigured('nvidia'),
+        local: true,
+      },
+      cooldownModelIds,
+      lastAutoSelectedModel,
+      lastFailoverReason,
+    });
+  });
+
   // Real-time camera frame object recognition, directional guidance & memory-aware analysis
   app.post('/api/vision/analyze', async (req, res) => {
     try {
@@ -392,9 +721,9 @@ async function startServer() {
         return;
       }
 
-      const ai = getGeminiClient();
       const languageName = resolveLanguageName(requestedLanguage);
       const cleanedBase64 = imageBase64.replace(/^data:image\/[a-zA-Z0-9.+-]+;base64,/, '');
+      const autoFailover = req.body?.autoFailover !== false;
 
       const memoryContext =
         Array.isArray(savedPlacesSummary) && savedPlacesSummary.length > 0
@@ -419,40 +748,26 @@ async function startServer() {
         .filter(Boolean)
         .join(' ');
 
-      const { response, modelUsed } = await generateWithFreeModelFallback(
-        ai,
-        requestedModel,
-        (modelName, thinkingLevel) => ({
-          model: modelName,
-          contents: {
-            parts: [
-              {
-                inlineData: {
-                  mimeType,
-                  data: cleanedBase64,
-                },
-              },
-              {
-                text: `Analyze this first-person camera view for a blind traveler (works both indoors inside home/buildings and outdoors on streets). ${contextLines} Perform complete object recognition: name what is on the left, straight ahead, and on the right; give unmistakable turn-by-turn directions (turn left, turn right, walk straight, pause) with step counts and clock-face positions; and report every visible object and obstacle.`,
-              },
-            ],
-          },
-          config: {
-            systemInstruction: `You are ClearWay Jarvis, a calm, intelligent, attentive personal mobility AI companion for blind and visually impaired people, working seamlessly both indoors (rooms, furniture, doorways, stairs) and outdoors (sidewalks, crosswalks, bollards, traffic). Speak EVERY user-facing text field strictly in ${languageName}. Always give crystal-clear spatial object recognition ("On your left is..., ahead is..., on your right is...") and direct actionable turn instructions ("Turn left here", "Step slightly right", "Walk 3 steps straight"). Keep urgentAlert crisp and fast for immediate on-the-go adjustments. Never invent objects not visible in the frame.`,
-            responseMimeType: 'application/json',
-            responseSchema: VISION_ANALYSIS_SCHEMA,
-            thinkingConfig: { thinkingLevel },
-          },
-        })
-      );
+      const { data: parsed, modelUsed, providerUsed } =
+        await generateStructuredWithMultiProviderFailover({
+          requestedModel,
+          autoFailover,
+          imageBase64: cleanedBase64,
+          mimeType,
+          systemInstruction: `You are ClearWay Jarvis, a calm, intelligent, attentive personal mobility AI companion for blind and visually impaired people, working seamlessly both indoors (rooms, furniture, doorways, stairs) and outdoors (sidewalks, crosswalks, bollards, traffic). Speak EVERY user-facing text field strictly in ${languageName}. Always give crystal-clear spatial object recognition ("On your left is..., ahead is..., on your right is...") and direct actionable turn instructions ("Turn left here", "Step slightly right", "Walk 3 steps straight"). Keep urgentAlert crisp and fast for immediate on-the-go adjustments. Never invent objects not visible in the frame.`,
+          userPrompt: `Analyze this first-person camera view for a blind traveler (works both indoors inside home/buildings and outdoors on streets). ${contextLines} Perform complete object recognition: name what is on the left, straight ahead, and on the right; give unmistakable turn-by-turn directions (turn left, turn right, walk straight, pause) with step counts and clock-face positions; and report every visible object and obstacle.`,
+          geminiSchema: VISION_ANALYSIS_SCHEMA,
+          jsonKeysHint:
+            'urgentAlert, urgencyLevel ("clear"|"caution"|"danger"), safestPathDirection ("straight"|"slight_left"|"slight_right"|"turn_left"|"turn_right"|"stop"), directionalTurnCue, safestPathInstruction, sceneSummary, destinationProgress, environmentType ("indoor"|"outdoor"), matchedMemoryName, lightingCondition ("bright"|"moderate"|"dim"), obstacles (array of {id,name,clockPosition,distanceMeters,distanceSteps,zone,heightLevel,severity,avoidanceTip}), visibleObjects (array of {name,clockPosition,distanceText,zone,heightLevel,spatialNote})',
+        });
 
-      const rawText = (response.text ?? '').trim();
-      const parsed = JSON.parse(rawText);
       res.json({
         ...parsed,
+        obstacles: Array.isArray(parsed.obstacles) ? parsed.obstacles : [],
+        visibleObjects: Array.isArray(parsed.visibleObjects) ? parsed.visibleObjects : [],
         analyzedAt: Date.now(),
         source: 'online-gemini',
-        modelUsed,
+        modelUsed: `${providerUsed.toUpperCase()}: ${modelUsed}`,
       });
     } catch (err) {
       const { status, message } = getFriendlyApiError(err);
@@ -480,46 +795,31 @@ async function startServer() {
         return;
       }
 
-      const ai = getGeminiClient();
       const languageName = resolveLanguageName(requestedLanguage);
       const cleanedBase64 = imageBase64.replace(/^data:image\/[a-zA-Z0-9.+-]+;base64,/, '');
+      const autoFailover = req.body?.autoFailover !== false;
 
-      const { response, modelUsed } = await generateWithFreeModelFallback(
-        ai,
-        requestedModel,
-        (modelName, thinkingLevel) => ({
-          model: modelName,
-          contents: {
-            parts: [
-              {
-                inlineData: {
-                  mimeType,
-                  data: cleanedBase64,
-                },
-              },
-              {
-                text: `The blind user wants to know where they are standing right now using their recorded location memory. Respond strictly in ${languageName}. Saved indoor/outdoor places memory: ${JSON.stringify(
-                  Array.isArray(savedPlaces) ? savedPlaces.slice(0, 15) : []
-                )}. Current heading: ${headingDegrees ?? 'unknown'}°. GPS: ${
-                  latitude !== null && longitude !== null ? `${latitude}, ${longitude}` : 'indoor/unavailable'
-                }. Active destination: ${destination || 'none'}. Compare the live camera view with the saved places list. If it matches a saved place, state clearly that they have returned to that place, explain where they are standing relative to its recorded objects/landmarks, and tell them which way to turn or walk next. If it is a new place, describe their exact indoor/outdoor standing location clearly and suggest saving it.`,
-              },
-            ],
-          },
-          config: {
-            systemInstruction: `You are ClearWay Jarvis Location Memory Assistant. Respond strictly in ${languageName}. Speak warmly, clearly, and precisely like a personal AI guide helping a blind person orient inside their home or anywhere outdoors.`,
-            responseMimeType: 'application/json',
-            responseSchema: MEMORY_MATCH_SCHEMA,
-            thinkingConfig: { thinkingLevel },
-          },
-        })
-      );
+      const { data: parsed, modelUsed, providerUsed } =
+        await generateStructuredWithMultiProviderFailover({
+          requestedModel,
+          autoFailover,
+          imageBase64: cleanedBase64,
+          mimeType,
+          systemInstruction: `You are ClearWay Jarvis Location Memory Assistant. Respond strictly in ${languageName}. Speak warmly, clearly, and precisely like a personal AI guide helping a blind person orient inside their home or anywhere outdoors.`,
+          userPrompt: `The blind user wants to know where they are standing right now using their recorded location memory. Respond strictly in ${languageName}. Saved indoor/outdoor places memory: ${JSON.stringify(
+            Array.isArray(savedPlaces) ? savedPlaces.slice(0, 15) : []
+          )}. Current heading: ${headingDegrees ?? 'unknown'}°. GPS: ${
+            latitude !== null && longitude !== null ? `${latitude}, ${longitude}` : 'indoor/unavailable'
+          }. Active destination: ${destination || 'none'}. Compare the live camera view with the saved places list. If it matches a saved place, state clearly that they have returned to that place, explain where they are standing relative to its recorded objects/landmarks, and tell them which way to turn or walk next. If it is a new place, describe their exact indoor/outdoor standing location clearly and suggest saving it.`,
+          geminiSchema: MEMORY_MATCH_SCHEMA,
+          jsonKeysHint:
+            'matchedPlaceId, matchedPlaceName, confidencePercent, standingPositionSpoken, nextTurnGuidance',
+        });
 
-      const parsed = JSON.parse((response.text ?? '').trim());
       res.json({
         ...parsed,
         matchedAt: Date.now(),
-        modelUsed,
+        modelUsed: `${providerUsed.toUpperCase()}: ${modelUsed}`,
       });
     } catch (err) {
       const { status, message } = getFriendlyApiError(err);
@@ -543,42 +843,29 @@ async function startServer() {
         return;
       }
 
-      const ai = getGeminiClient();
       const languageName = resolveLanguageName(requestedLanguage);
       const cleanedBase64 = imageBase64.replace(/^data:image\/[a-zA-Z0-9.+-]+;base64,/, '');
+      const autoFailover = req.body?.autoFailover !== false;
 
-      const { response, modelUsed } = await generateWithFreeModelFallback(
-        ai,
-        requestedModel,
-        (modelName, thinkingLevel) => ({
-          model: modelName,
-          contents: {
-            parts: [
-              {
-                inlineData: {
-                  mimeType,
-                  data: cleanedBase64,
-                },
-              },
-              {
-                text: `Perform a thorough Lens visual inspection of this live camera frame for a blind user. Respond in ${languageName}. Focus: ${focusPrompt}. Extract every readable text string verbatim, identify key landmarks and objects with left/center/right clock-face directions, and give clear spoken guidance in ${languageName}.`,
-              },
-            ],
-          },
-          config: {
-            systemInstruction: `You are ClearWay Jarvis Lens, a high-clarity visual recognition and OCR reader for blind travelers. Respond strictly in ${languageName} (while keeping detectedText verbatim as printed on signs). Present clear left/right/ahead directions and practical guidance.`,
-            responseMimeType: 'application/json',
-            responseSchema: LENS_INSPECT_SCHEMA,
-            thinkingConfig: { thinkingLevel },
-          },
-        })
-      );
+      const { data: parsed, modelUsed, providerUsed } =
+        await generateStructuredWithMultiProviderFailover({
+          requestedModel,
+          autoFailover,
+          imageBase64: cleanedBase64,
+          mimeType,
+          systemInstruction: `You are ClearWay Jarvis Lens, a high-clarity visual recognition and OCR reader for blind travelers. Respond strictly in ${languageName} (while keeping detectedText verbatim as printed on signs). Present clear left/right/ahead directions and practical guidance.`,
+          userPrompt: `Perform a thorough Lens visual inspection of this live camera frame for a blind user. Respond in ${languageName}. Focus: ${focusPrompt}. Extract every readable text string verbatim, identify key landmarks and objects with left/center/right clock-face directions, and give clear spoken guidance in ${languageName}.`,
+          geminiSchema: LENS_INSPECT_SCHEMA,
+          jsonKeysHint:
+            'headline, spokenGuide, detectedText (string array), identifiedEntities (array of {label,category,clockPosition,detail}), safetyInstruction',
+        });
 
-      const parsed = JSON.parse((response.text ?? '').trim());
       res.json({
         ...parsed,
+        detectedText: Array.isArray(parsed.detectedText) ? parsed.detectedText : [],
+        identifiedEntities: Array.isArray(parsed.identifiedEntities) ? parsed.identifiedEntities : [],
         inspectedAt: Date.now(),
-        modelUsed,
+        modelUsed: `${providerUsed.toUpperCase()}: ${modelUsed}`,
       });
     } catch (err) {
       const { status, message } = getFriendlyApiError(err);
@@ -609,53 +896,37 @@ async function startServer() {
         return;
       }
 
-      const ai = getGeminiClient();
       const languageName = resolveLanguageName(requestedLanguage);
       const cleanedBase64 = imageBase64.replace(/^data:image\/[a-zA-Z0-9.+-]+;base64,/, '');
+      const autoFailover = req.body?.autoFailover !== false;
 
       const memoryHint =
         Array.isArray(savedPlacesSummary) && savedPlacesSummary.length > 0
           ? `Recorded places memory: ${JSON.stringify(savedPlacesSummary.slice(0, 10))}.`
           : '';
 
-      const { response, modelUsed } = await generateWithFreeModelFallback(
-        ai,
-        requestedModel,
-        (modelName, thinkingLevel) => ({
-          model: modelName,
-          contents: {
-            parts: [
-              {
-                inlineData: {
-                  mimeType,
-                  data: cleanedBase64,
-                },
-              },
-              {
-                text: `The blind user is pointing their camera and asks: "${question}". Respond strictly in ${languageName}. ${
-                  destination ? `Current destination: "${destination}".` : ''
-                } ${
-                  headingDegrees !== null && headingDegrees !== undefined
-                    ? `Compass heading: ${Math.round(Number(headingDegrees))} degrees.`
-                    : ''
-                } ${memoryHint} Answer clearly like a helpful Jarvis companion using exact object recognition (left, ahead, right), clock-face directions, step counts, and clear turn instructions.`,
-              },
-            ],
-          },
-          config: {
-            systemInstruction: `You are ClearWay Jarvis, a multilingual live camera eyes assistant for blind users indoors and outdoors. Answer their spoken question strictly in ${languageName} in 2 to 4 clear spoken sentences. Always give explicit left/right/straight walking cues when relevant.`,
-            responseMimeType: 'application/json',
-            responseSchema: ASK_CAMERA_SCHEMA,
-            thinkingConfig: { thinkingLevel },
-          },
-        })
-      );
+      const { data: parsed, modelUsed, providerUsed } =
+        await generateStructuredWithMultiProviderFailover({
+          requestedModel,
+          autoFailover,
+          imageBase64: cleanedBase64,
+          mimeType,
+          systemInstruction: `You are ClearWay Jarvis, a multilingual live camera eyes assistant for blind users indoors and outdoors. Answer their spoken question strictly in ${languageName} in 2 to 4 clear spoken sentences. Always give explicit left/right/straight walking cues when relevant.`,
+          userPrompt: `The blind user is pointing their camera and asks: "${question}". Respond strictly in ${languageName}. ${
+            destination ? `Current destination: "${destination}".` : ''
+          } ${
+            headingDegrees !== null && headingDegrees !== undefined
+              ? `Compass heading: ${Math.round(Number(headingDegrees))} degrees.`
+              : ''
+          } ${memoryHint} Answer clearly like a helpful Jarvis companion using exact object recognition (left, ahead, right), clock-face directions, step counts, and clear turn instructions.`,
+          geminiSchema: ASK_CAMERA_SCHEMA,
+          jsonKeysHint: 'spokenAnswer, actionHint, safestPathDirection',
+        });
 
-      const parsed = JSON.parse((response.text ?? '').trim());
       res.json({
         ...parsed,
         answeredAt: Date.now(),
-        modelUsed,
+        modelUsed: `${providerUsed.toUpperCase()}: ${modelUsed}`,
       });
     } catch (err) {
       const { status, message } = getFriendlyApiError(err);
@@ -825,49 +1096,31 @@ async function startServer() {
         language: requestedLanguage,
       } = req.body ?? {};
 
-      const ai = getGeminiClient();
       const languageName = resolveLanguageName(requestedLanguage);
-      const parts: Array<
-        { inlineData: { mimeType: string; data: string } } | { text: string }
-      > = [];
-
-      if (imageBase64 && typeof imageBase64 === 'string') {
-        const cleanedBase64 = imageBase64.replace(/^data:image\/[a-zA-Z0-9.+-]+;base64,/, '');
-        parts.push({
-          inlineData: {
-            mimeType,
-            data: cleanedBase64,
-          },
-        });
-      }
+      const cleanedBase64 =
+        imageBase64 && typeof imageBase64 === 'string'
+          ? imageBase64.replace(/^data:image\/[a-zA-Z0-9.+-]+;base64,/, '')
+          : undefined;
 
       const coordText =
         typeof latitude === 'number' && typeof longitude === 'number'
           ? `GPS coordinates: ${latitude.toFixed(5)}, ${longitude.toFixed(5)}.`
           : 'GPS coordinates unavailable.';
 
-      parts.push({
-        text: `A blind traveler pressed "Ask for Help" because they feel disoriented or need assistance. Respond strictly in ${languageName}. ${coordText} ${
+      const { data: parsed } = await generateStructuredWithMultiProviderFailover({
+        requestedModel: 'auto',
+        autoFailover: true,
+        imageBase64: cleanedBase64,
+        mimeType,
+        systemInstruction: `You are ClearWay Jarvis Emergency Orientation Support. Respond strictly in ${languageName}. Be calm, grounding, concise, and clear. Never cause panic. Prioritize finding a safe spot away from road traffic and giving unmistakable landmark descriptions.`,
+        userPrompt: `A blind traveler pressed "Ask for Help" because they feel disoriented or need assistance. Respond strictly in ${languageName}. ${coordText} ${
           destination ? `Intended destination: "${destination}".` : ''
         } Calmly reassure them, identify visible signs/landmarks/safe standing spots from the camera view, and summarize their visual location concisely so they can share it with a caregiver or bystander.`,
+        geminiSchema: HELP_ASSIST_SCHEMA,
+        jsonKeysHint:
+          'reassuranceSpoken, locationDescriptionForCaregiver, immediateSafetyAction',
       });
 
-      const { response } = await generateWithFreeModelFallback(
-        ai,
-        'gemini-4-hydrogen',
-        (modelName, thinkingLevel) => ({
-          model: modelName,
-          contents: { parts },
-          config: {
-            systemInstruction: `You are ClearWay Jarvis Emergency Orientation Support. Respond strictly in ${languageName}. Be calm, grounding, concise, and clear. Never cause panic. Prioritize finding a safe spot away from road traffic and giving unmistakable landmark descriptions.`,
-            responseMimeType: 'application/json',
-            responseSchema: HELP_ASSIST_SCHEMA,
-            thinkingConfig: { thinkingLevel },
-          },
-        })
-      );
-
-      const parsed = JSON.parse((response.text ?? '').trim());
       res.json({
         ...parsed,
         assistedAt: Date.now(),

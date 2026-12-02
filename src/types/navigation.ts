@@ -8,12 +8,20 @@ export type PathDirection =
   | 'turn_right'
   | 'stop';
 
+export type SafestPathDirection = PathDirection;
+
 export type SpatialZone = 'left' | 'center' | 'right';
 export type HeightLevel = 'ground' | 'waist' | 'head';
 export type SeverityLevel = 'high' | 'medium' | 'low';
 
-export type FreeCloudModelId = 'gemini-4-hydrogen' | 'gemini-3.1-flash-lite';
-export type LocalVisionModelId = 'local-corridor-sobel' | 'local-motion-hazard';
+export type FreeCloudModelId = string;
+export type LocalVisionModelId =
+  | 'local-hybrid-neural-cv'
+  | 'local-coco-ssd-lite'
+  | 'local-coco-ssd-mobilenet'
+  | 'local-corridor-sobel'
+  | 'local-motion-hazard'
+  | 'local-memory-fingerprint';
 export type EnvironmentType = 'indoor' | 'outdoor';
 
 export interface DetectedObstacle {
@@ -163,11 +171,28 @@ export interface AudioSettings {
   spatialEarcons: boolean;
   hapticFeedback: boolean;
   voiceEngine: 'device' | 'gemini';
-  cloudVisionModel: FreeCloudModelId;
+  cloudVisionModel: FreeCloudModelId; // 'auto' or any catalog model id
   localVisionModel: LocalVisionModelId;
+  autoQuotaFailover: boolean;
   announceAllObjectsOnScan: boolean;
   autoRecordMemory: boolean;
   trustedHelperPhone: string;
+}
+
+export interface ProviderStatusSummary {
+  gemini: boolean;
+  xai: boolean;
+  groq: boolean;
+  nvidia: boolean;
+  local: boolean;
+}
+
+export interface ModelRuntimeStatus {
+  totalModels: number;
+  providers: ProviderStatusSummary;
+  cooldownModelIds: string[];
+  lastAutoSelectedModel: string | null;
+  lastFailoverReason: string | null;
 }
 
 export type CameraSourceMode = 'live' | 'sample' | 'upload';

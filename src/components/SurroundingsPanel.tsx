@@ -26,6 +26,7 @@ import type {
   LensInspectionResult,
   LocationMemoryRecord,
   MapsGroundingResult,
+  ModelRuntimeStatus,
   OfflineMapRegion,
   SavedRoute,
   SpatialZone,
@@ -34,8 +35,10 @@ import type {
 import type { WorkspaceSection } from './Header';
 import { OfflineMapRegionPanel } from './OfflineMapRegionPanel';
 import { LocationMemoryPanel } from './LocationMemoryPanel';
+import { ModelHubPanel } from './ModelHubPanel';
 import { PWAInstallButton } from './PWAInstallButton';
 import { SUPPORTED_LANGUAGES } from '../lib/languages';
+import type { WebCachedModelStatus } from '../lib/localWebCacheModels';
 
 interface SurroundingsPanelProps {
   activeSection: WorkspaceSection;
@@ -90,6 +93,14 @@ interface SurroundingsPanelProps {
   onSelectRegionForOfflineUse: (region: OfflineMapRegion) => void;
   onSearchMapsGrounding: (query: string, lat?: number, lng?: number) => void;
   onRequestCurrentGps: () => void;
+  // 62-model hub & Web-Cache offline models
+  modelStatus: ModelRuntimeStatus | null;
+  webCachedModels: WebCachedModelStatus[];
+  cachingModelId: string | null;
+  cachingProgressText: string | null;
+  onCacheWebModel: (modelId: 'local-coco-ssd-lite' | 'local-coco-ssd-mobilenet') => void;
+  onClearWebModelCache: () => void;
+  onRefreshModelStatus: () => void;
 }
 
 const QUICK_VOICE_QUESTIONS = [
@@ -145,6 +156,13 @@ export function SurroundingsPanel({
   onSelectRegionForOfflineUse,
   onSearchMapsGrounding,
   onRequestCurrentGps,
+  modelStatus,
+  webCachedModels,
+  cachingModelId,
+  cachingProgressText,
+  onCacheWebModel,
+  onClearWebModelCache,
+  onRefreshModelStatus,
 }: SurroundingsPanelProps) {
   const [questionInput, setQuestionInput] = useState('');
   const [zoneFilter, setZoneFilter] = useState<'all' | SpatialZone>('all');
@@ -925,87 +943,18 @@ export function SurroundingsPanel({
                 </p>
               </div>
 
-              {/* Free Cloud Vision Model */}
-              <div className="space-y-2">
-                <span className="block text-xs font-semibold text-stone-600 dark:text-stone-400">
-                  Online Vision, Memory &amp; Lens Model (Free Tier)
-                </span>
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                  {[
-                    {
-                      id: 'gemini-4-hydrogen' as const,
-                      title: 'Gemini 4 Hydrogen',
-                      meta: 'Free · High Clarity & Maps Grounding',
-                    },
-                    {
-                      id: 'gemini-3.1-flash-lite' as const,
-                      title: 'Gemini 3.1 Flash Lite',
-                      meta: 'Free · Fastest Live Scan Latency',
-                    },
-                  ].map((m) => {
-                    const active = audioSettings.cloudVisionModel === m.id;
-                    return (
-                      <button
-                        key={m.id}
-                        type="button"
-                        onClick={() => onUpdateAudioSettings({ cloudVisionModel: m.id })}
-                        aria-pressed={active}
-                        className={`rounded-xl border p-3 text-left transition-colors cursor-pointer ${
-                          active
-                            ? 'border-amber-400 bg-amber-400/15 text-stone-950 dark:text-amber-100'
-                            : 'border-stone-300 text-stone-800 hover:bg-stone-100 dark:border-white/15 dark:text-stone-200 dark:hover:bg-white/[0.05]'
-                        }`}
-                      >
-                        <p className="font-display text-xs font-bold">{m.title}</p>
-                        <p className="mt-0.5 text-[11px] text-stone-600 dark:text-stone-400">
-                          {m.meta}
-                        </p>
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-
-              {/* Local Offline On-Device Model */}
-              <div className="space-y-2">
-                <span className="block text-xs font-semibold text-stone-600 dark:text-stone-400">
-                  Local On-Device Offline Vision &amp; Memory Model (No Internet)
-                </span>
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                  {[
-                    {
-                      id: 'local-corridor-sobel' as const,
-                      title: 'Local Corridor Sobel',
-                      meta: 'On-device · Balanced lane & visual memory',
-                    },
-                    {
-                      id: 'local-motion-hazard' as const,
-                      title: 'Local Motion & Hazard',
-                      meta: 'On-device · High sensitivity moving alerts',
-                    },
-                  ].map((m) => {
-                    const active = audioSettings.localVisionModel === m.id;
-                    return (
-                      <button
-                        key={m.id}
-                        type="button"
-                        onClick={() => onUpdateAudioSettings({ localVisionModel: m.id })}
-                        aria-pressed={active}
-                        className={`rounded-xl border p-3 text-left transition-colors cursor-pointer ${
-                          active
-                            ? 'border-amber-400 bg-amber-400/15 text-stone-950 dark:text-amber-100'
-                            : 'border-stone-300 text-stone-800 hover:bg-stone-100 dark:border-white/15 dark:text-stone-200 dark:hover:bg-white/[0.05]'
-                        }`}
-                      >
-                        <p className="font-display text-xs font-bold">{m.title}</p>
-                        <p className="mt-0.5 text-[11px] text-stone-600 dark:text-stone-400">
-                          {m.meta}
-                        </p>
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
+              {/* 62-Model Multi-Provider Hub + Web-Cache Offline Models + Auto Quota Failover */}
+              <ModelHubPanel
+                audioSettings={audioSettings}
+                onUpdateAudioSettings={onUpdateAudioSettings}
+                modelStatus={modelStatus}
+                webCachedModels={webCachedModels}
+                cachingModelId={cachingModelId}
+                cachingProgressText={cachingProgressText}
+                onCacheWebModel={onCacheWebModel}
+                onClearWebModelCache={onClearWebModelCache}
+                onRefreshModelStatus={onRefreshModelStatus}
+              />
             </div>
 
             {/* Complete AI Voice & Accessibility Settings */}

@@ -7,7 +7,15 @@ import { MobileBottomBar } from './components/MobileBottomBar';
 import { HelpAssistModal } from './components/HelpAssistModal';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { audioEngine } from './lib/audioEngine';
-import { analyzeFrameOffline, resetOfflineMotionBaseline } from './lib/offlineVisionEngine';
+import { resetOfflineMotionBaseline } from './lib/offlineVisionEngine';
+import {
+  analyzeFrameWithLocalModel,
+  clearWebCachedModels,
+  loadOrCacheNeuralModel,
+  loadWebCachedModelStatuses,
+  type WebCachedModelStatus,
+} from './lib/localWebCacheModels';
+import { TOTAL_MODEL_COUNT } from './lib/modelRegistry';
 import {
   SAMPLE_CAMERA_SCENES,
   loadSavedRoutes,
@@ -42,6 +50,7 @@ import type {
   LensInspectionResult,
   LocationMemoryRecord,
   MapsGroundingResult,
+  ModelRuntimeStatus,
   OfflineMapRegion,
   SampleCameraScene,
   SavedRoute,
@@ -142,7 +151,7 @@ export default function App() {
     precisionLabel: 'Standard',
   });
 
-  // Multilingual Jarvis Voice, Free/Local Models & Accessibility preferences
+  // Multilingual Jarvis Voice, 62-Model Auto-Failover & Web-Cached Offline Models
   const [audioSettings, setAudioSettings] = useState<AudioSettings>({
     languageCode: 'en-US',
     speechRate: 1.12,
@@ -150,12 +159,21 @@ export default function App() {
     spatialEarcons: true,
     hapticFeedback: true,
     voiceEngine: 'gemini',
-    cloudVisionModel: 'gemini-4-hydrogen',
-    localVisionModel: 'local-corridor-sobel',
+    cloudVisionModel: 'auto',
+    localVisionModel: 'local-hybrid-neural-cv',
+    autoQuotaFailover: true,
     announceAllObjectsOnScan: false,
     autoRecordMemory: true,
     trustedHelperPhone: '',
   });
+
+  // Live 62-model multi-provider status & Web-Cache offline neural state
+  const [modelStatus, setModelStatus] = useState<ModelRuntimeStatus | null>(null);
+  const [webCachedModels, setWebCachedModels] = useState<WebCachedModelStatus[]>(() =>
+    loadWebCachedModelStatuses()
+  );
+  const [cachingModelId, setCachingModelId] = useState<string | null>(null);
+  const [cachingProgressText, setCachingProgressText] = useState<string | null>(null);
 
   const activeLanguage = findLanguageByCode(audioSettings.languageCode);
 
@@ -262,6 +280,63 @@ export default function App() {
       root.classList.remove('dark');
     }
   }, [isDarkTheme]);
+
+  // Fetch server-side 62-model provider readiness & quota cooldown status
+  const fetchModelRuntimeStatus = useCallback(async () => {
+    try {
+      const res = await fetch('/api/models/status');
+      if (res.ok) {
+        const data = (await res.json()) as ModelRuntimeStatus;
+        setModelStatus(data);
+      }
+    } catch {
+      // Ignore while offline
+    }
+  }, []);
+
+  useEffect(() => {
+    void fetchModelRuntimeStatus();
+  }, [fetchModelRuntimeStatus]);
+
+  // Download & save TensorFlow.js COCO-SSD model weights into Browser Web Cache for 100% offline use
+  const handleCacheWebModel = useCallback(
+    async (modelId: 'local-coco-ssd-lite' | 'local-coco-ssd-mobilenet') => {
+      setCachingModelId(modelId);
+      setCachingProgressText('Starting Web Cache model download...');
+      speakMessage('Downloading offline neural vision model into your browser web cache. Please wait a moment.', {
+        urgent: true,
+        logType: 'system',
+      });
+      try {
+        await loadOrCacheNeuralModel(modelId, (stage) => setCachingProgressText(stage));
+        setWebCachedModels(loadWebCachedModelStatuses());
+        setAudioSettings((prev) => ({ ...prev, localVisionModel: modelId }));
+        speakMessage(
+          'Offline neural vision model saved to your browser web cache! It will now recognize 80 objects completely offline without internet.',
+          { urgent: false, logType: 'system' }
+        );
+      } catch {
+        setCachingProgressText('Unable to cache neural model right now. Built-in Sobel CV remains active offline.');
+        speakMessage(
+          'Could not download neural weights right now. Built-in offline Sobel obstacle vision remains active.',
+          { urgent: true, logType: 'system' }
+        );
+      } finally {
+        setCachingModelId(null);
+      }
+    },
+    [speakMessage]
+  );
+
+  const handleClearWebModelCache = useCallback(async () => {
+    await clearWebCachedModels();
+    setWebCachedModels([]);
+    setCachingProgressText(null);
+    speakMessage('Cleared cached browser neural models. Instant built-in offline vision remains ready.', {
+      urgent: true,
+      logType: 'system',
+    });
+  }, [speakMessage]);
 
   // Listen for OS/Browser online & offline transitions
   useEffect(() => {
@@ -572,6 +647,7 @@ export default function App() {
           longitude: calibration.gpsLongitude,
           destination,
           model: audioSettings.cloudVisionModel,
+          autoFailover: audioSettings.autoQuotaFailover,
           language: activeLanguage.name,
         }),
       });
@@ -712,7 +788,7 @@ export default function App() {
         let result: VisionAnalysisResult;
 
         if (useOffline) {
-          result = analyzeFrameOffline(frame.canvas, {
+          result = await analyzeFrameWithLocalModel(frame.canvas, {
             destination,
             activeRoute,
             activeStepIndex,
@@ -745,6 +821,7 @@ export default function App() {
               headingDegrees: calibration.compassHeading ?? calibration.referenceBearing,
               recalibrated: Boolean(options.recalibrated),
               model: audioSettings.cloudVisionModel,
+              autoFailover: audioSettings.autoQuotaFailover,
               language: activeLanguage.name,
               savedPlacesSummary: compactMemory,
             }),
@@ -755,6 +832,7 @@ export default function App() {
             throw new Error(errPayload.error || `Server error ${res.status}`);
           }
           result = (await res.json()) as VisionAnalysisResult;
+          void fetchModelRuntimeStatus();
         }
 
         setAnalysis(result);
@@ -851,7 +929,8 @@ export default function App() {
       } catch (err) {
         const message = err instanceof Error ? err.message : 'Unable to reach vision service.';
         setApiNotice(message);
-        const localFallback = analyzeFrameOffline(frame.canvas, {
+        void fetchModelRuntimeStatus();
+        const localFallback = await analyzeFrameWithLocalModel(frame.canvas, {
           destination,
           activeRoute,
           activeStepIndex,
@@ -865,7 +944,7 @@ export default function App() {
           audioEngine.playObstacleEarcon(primaryHazard.zone, primaryHazard.severity, audioSettings);
         }
         speakMessage(
-          `Cloud AI is busy. Local on-device camera scan: ${localFallback.urgentAlert} ${localFallback.safestPathInstruction}`,
+          `Cloud quota reached or busy. Auto-switched to local offline model: ${localFallback.urgentAlert} ${localFallback.safestPathInstruction}`,
           { urgent: true, logType: 'alert', urgency: localFallback.urgencyLevel }
         );
       } finally {
@@ -906,7 +985,7 @@ export default function App() {
 
       try {
         if (offlineMode) {
-          const local = analyzeFrameOffline(frame.canvas, {
+          const local = await analyzeFrameWithLocalModel(frame.canvas, {
             destination,
             activeRoute: savedRoutes.find((r) => r.id === activeRouteId) ?? null,
             activeStepIndex,
@@ -915,7 +994,7 @@ export default function App() {
           });
           setAnalysis(local);
           const localLens: LensInspectionResult = {
-            headline: 'Offline Local Visual Inspection',
+            headline: 'Offline Web-Cache Visual Inspection',
             spokenGuide: `${local.urgentAlert} ${local.sceneSummary}`,
             detectedText: [],
             identifiedEntities: local.visibleObjects.map((o) => ({
@@ -926,7 +1005,7 @@ export default function App() {
             })),
             safetyInstruction: local.safestPathInstruction,
             inspectedAt: Date.now(),
-            modelUsed: audioSettings.localVisionModel,
+            modelUsed: local.modelUsed || audioSettings.localVisionModel,
           };
           setLensResult(localLens);
           speakMessage(
@@ -946,6 +1025,7 @@ export default function App() {
               customFocus ||
               'Read all signs, storefronts, warning markers, street labels, and identify every key landmark and object clearly.',
             model: audioSettings.cloudVisionModel,
+            autoFailover: audioSettings.autoQuotaFailover,
             language: activeLanguage.name,
           }),
         });
@@ -957,6 +1037,7 @@ export default function App() {
 
         const data = (await res.json()) as LensInspectionResult;
         setLensResult(data);
+        void fetchModelRuntimeStatus();
 
         const textLine =
           data.detectedText.length > 0
@@ -970,7 +1051,8 @@ export default function App() {
       } catch (err) {
         const message = err instanceof Error ? err.message : 'Lens inspection failed.';
         setApiNotice(message);
-        const local = analyzeFrameOffline(frame.canvas, {
+        void fetchModelRuntimeStatus();
+        const local = await analyzeFrameWithLocalModel(frame.canvas, {
           destination,
           activeRoute: savedRoutes.find((r) => r.id === activeRouteId) ?? null,
           activeStepIndex,
@@ -979,7 +1061,7 @@ export default function App() {
         });
         setAnalysis(local);
         const localLens: LensInspectionResult = {
-          headline: 'Local On-Device Visual Fallback',
+          headline: 'Local Web-Cache Visual Fallback',
           spokenGuide: `${local.urgentAlert} ${local.sceneSummary}`,
           detectedText: [],
           identifiedEntities: local.visibleObjects.map((o) => ({
@@ -990,11 +1072,11 @@ export default function App() {
           })),
           safetyInstruction: local.safestPathInstruction,
           inspectedAt: Date.now(),
-          modelUsed: audioSettings.localVisionModel,
+          modelUsed: local.modelUsed || audioSettings.localVisionModel,
         };
         setLensResult(localLens);
         speakMessage(
-          `Cloud Lens is temporarily busy. Local visual check: ${localLens.spokenGuide}`,
+          `Cloud Lens busy. Auto-switched to local offline model: ${localLens.spokenGuide}`,
           { urgent: true, logType: 'lens' }
         );
       } finally {
@@ -1292,7 +1374,7 @@ export default function App() {
     try {
       if (offlineMode || !frame) {
         const local = frame
-          ? analyzeFrameOffline(frame.canvas, {
+          ? await analyzeFrameWithLocalModel(frame.canvas, {
               destination,
               activeRoute: savedRoutes.find((r) => r.id === activeRouteId) ?? null,
               activeStepIndex,
@@ -1479,7 +1561,7 @@ export default function App() {
 
       try {
         if (offlineMode) {
-          const local = analyzeFrameOffline(frame.canvas, {
+          const local = await analyzeFrameWithLocalModel(frame.canvas, {
             destination,
             activeRoute: savedRoutes.find((r) => r.id === activeRouteId) ?? null,
             activeStepIndex,
@@ -1487,7 +1569,7 @@ export default function App() {
             localModel: audioSettings.localVisionModel,
           });
           setAnalysis(local);
-          const reply = `Offline camera response: ${local.urgentAlert} ${local.safestPathInstruction} ${local.destinationProgress}`;
+          const reply = `Offline Web-Cache camera response: ${local.urgentAlert} ${local.safestPathInstruction} ${local.destinationProgress}`;
           speakMessage(reply, { urgent: true, logType: 'answer' });
           return;
         }
@@ -1508,6 +1590,7 @@ export default function App() {
             destination,
             headingDegrees: calibration.compassHeading ?? calibration.referenceBearing,
             model: audioSettings.cloudVisionModel,
+            autoFailover: audioSettings.autoQuotaFailover,
             language: activeLanguage.name,
             savedPlacesSummary: compactMemory,
           }),
@@ -1523,6 +1606,7 @@ export default function App() {
           actionHint: string;
           safestPathDirection: VisionAnalysisResult['safestPathDirection'];
         };
+        void fetchModelRuntimeStatus();
 
         setAnalysis((prev) =>
           prev
@@ -1538,7 +1622,8 @@ export default function App() {
       } catch (err) {
         const message = err instanceof Error ? err.message : 'Unable to answer camera question.';
         setApiNotice(message);
-        const local = analyzeFrameOffline(frame.canvas, {
+        void fetchModelRuntimeStatus();
+        const local = await analyzeFrameWithLocalModel(frame.canvas, {
           destination,
           activeRoute: savedRoutes.find((r) => r.id === activeRouteId) ?? null,
           activeStepIndex,
@@ -1547,7 +1632,7 @@ export default function App() {
         });
         setAnalysis(local);
         speakMessage(
-          `Cloud AI is temporarily busy. Local camera eyes update: ${local.urgentAlert} ${local.safestPathInstruction}`,
+          `Cloud AI busy. Auto-switched to local offline model: ${local.urgentAlert} ${local.safestPathInstruction}`,
           { urgent: true, logType: 'answer' }
         );
       } finally {
@@ -2142,7 +2227,13 @@ export default function App() {
             <div className="flex flex-wrap items-center gap-2 font-mono text-xs tabular-nums text-stone-600 dark:text-stone-400">
               <span>{activeLanguage.nativeLabel}</span>
               <span aria-hidden="true">·</span>
-              <span>{offlineMode ? 'Offline Local Models' : audioSettings.cloudVisionModel}</span>
+              <span>
+                {offlineMode
+                  ? `Offline · ${audioSettings.localVisionModel}`
+                  : audioSettings.cloudVisionModel === 'auto'
+                    ? `Auto (${TOTAL_MODEL_COUNT} Models)`
+                    : audioSettings.cloudVisionModel}
+              </span>
               <span aria-hidden="true">·</span>
               <span>{memories.length} Saved Places</span>
             </div>
@@ -2273,6 +2364,13 @@ export default function App() {
               onSelectRegionForOfflineUse={handleSelectRegionForOfflineUse}
               onSearchMapsGrounding={(q, lat, lng) => void handleSearchMapsGrounding(q, lat, lng)}
               onRequestCurrentGps={requestGpsFix}
+              modelStatus={modelStatus}
+              webCachedModels={webCachedModels}
+              cachingModelId={cachingModelId}
+              cachingProgressText={cachingProgressText}
+              onCacheWebModel={(id) => void handleCacheWebModel(id)}
+              onClearWebModelCache={() => void handleClearWebModelCache()}
+              onRefreshModelStatus={() => void fetchModelRuntimeStatus()}
             />
           </div>
         </div>

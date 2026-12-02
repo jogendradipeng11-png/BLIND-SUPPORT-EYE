@@ -3,7 +3,7 @@ services:
     name: clearway-voice-navigation
     runtime: node
     plan: free
-    buildCommand: npm install && npm run build
+    buildCommand: npm install --legacy-peer-deps && npm run build
     startCommand: npm start
     healthCheckPath: /api/health
     autoDeploy: true
@@ -13,4 +13,10 @@ services:
       - key: NODE_VERSION
         value: 22.14.0
       - key: GEMINI_API_KEY
+        sync: false
+      - key: XAI_API_KEY
+        sync: false
+      - key: GROQ_API_KEY
+        sync: false
+      - key: NVIDIA_API_KEY
         sync: false
