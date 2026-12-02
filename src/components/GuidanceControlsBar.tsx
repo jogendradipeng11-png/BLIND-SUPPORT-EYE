@@ -4,9 +4,11 @@ import {
   Focus,
   HelpCircle,
   LifeBuoy,
+  Map,
   Mic,
   MicOff,
   ScanEye,
+  ShieldCheck,
   Sparkles,
   Wifi,
   WifiOff,
@@ -15,6 +17,7 @@ import {
 interface GuidanceControlsBarProps {
   isListening: boolean;
   handsFreeVoice: boolean;
+  blindSafeTapMode: boolean;
   isVoiceOrchestrating: boolean;
   isAssistantSpeaking: boolean;
   lastAiActionLabel: string | null;
@@ -25,8 +28,10 @@ interface GuidanceControlsBarProps {
   offlineMode: boolean;
   isCalibrating: boolean;
   onToggleHandsFreeVoice: () => void;
+  onToggleBlindSafeTap: () => void;
   onToggleVoiceCommand: () => void;
   onExplainAllButtons: () => void;
+  onOpenCloseUpMap: () => void;
   onScanNow: () => void;
   onLensInspect: () => void;
   onRecalibrate: () => void;
@@ -37,6 +42,7 @@ interface GuidanceControlsBarProps {
 export function GuidanceControlsBar({
   isListening,
   handsFreeVoice,
+  blindSafeTapMode,
   isVoiceOrchestrating,
   isAssistantSpeaking,
   lastAiActionLabel,
@@ -47,8 +53,10 @@ export function GuidanceControlsBar({
   offlineMode,
   isCalibrating,
   onToggleHandsFreeVoice,
+  onToggleBlindSafeTap,
   onToggleVoiceCommand,
   onExplainAllButtons,
+  onOpenCloseUpMap,
   onScanNow,
   onLensInspect,
   onRecalibrate,
@@ -61,6 +69,7 @@ export function GuidanceControlsBar({
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
         <button
           type="button"
+          data-instant-action="true"
           onClick={onToggleHandsFreeVoice}
           aria-pressed={handsFreeVoice}
           aria-label={
@@ -91,6 +100,7 @@ export function GuidanceControlsBar({
 
         <button
           type="button"
+          data-instant-action="true"
           onClick={onToggleVoiceCommand}
           aria-pressed={isListening}
           aria-label={
@@ -115,6 +125,51 @@ export function GuidanceControlsBar({
               <span>{voiceSupported ? 'Tap & Speak Now' : 'Voice Input'}</span>
             </>
           )}
+        </button>
+      </div>
+
+      {/* Blind-Friendly vs Sighted Quick Accessibility Bar */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+        <button
+          type="button"
+          role="switch"
+          data-instant-action="true"
+          aria-checked={blindSafeTapMode}
+          onClick={onToggleBlindSafeTap}
+          aria-label={
+            blindSafeTapMode
+              ? 'Blind Safe-Tap Mode is ON: first tap on any button speaks what it does and suggests how to use it; second tap activates it. Tap to switch to Standard 1-Tap for sighted users.'
+              : 'Standard 1-Tap Mode for visible users is active. Tap to turn on Blind Safe-Tap Mode where first tap reads any button aloud before running.'
+          }
+          className={`flex min-h-[46px] items-center justify-between gap-2 rounded-xl border px-3.5 py-2 text-xs font-bold transition-colors cursor-pointer ${
+            blindSafeTapMode
+              ? 'border-emerald-500/60 bg-emerald-500/15 text-emerald-950 dark:text-emerald-200'
+              : 'border-stone-300 bg-white text-stone-800 hover:bg-stone-100 dark:border-white/15 dark:bg-[#13171E] dark:text-stone-200 dark:hover:bg-[#1B212B]'
+          }`}
+        >
+          <span className="inline-flex items-center gap-2 truncate">
+            <ShieldCheck
+              className={`h-4 w-4 shrink-0 ${
+                blindSafeTapMode ? 'text-emerald-600 dark:text-emerald-400' : 'text-amber-500 dark:text-amber-400'
+              }`}
+              aria-hidden="true"
+            />
+            <span className="truncate">
+              {blindSafeTapMode
+                ? 'Blind Safe-Tap: ON (Tap 1x Hear, 2x Run)'
+                : 'Visible 1-Tap Mode (Tap for Blind Safe-Tap)'}
+            </span>
+          </span>
+        </button>
+
+        <button
+          type="button"
+          onClick={onOpenCloseUpMap}
+          aria-label="Open Close-Up Street Map to zoom into streets, view live GPS location, and save walking routes on the map"
+          className="flex min-h-[46px] items-center justify-center gap-2 rounded-xl border border-amber-400/55 bg-amber-400/10 px-3.5 py-2 text-xs font-bold text-amber-950 hover:bg-amber-400/20 dark:text-amber-300 transition-colors cursor-pointer"
+        >
+          <Map className="h-4 w-4 shrink-0" aria-hidden="true" />
+          <span>Close-Up Street Map &amp; Save Route</span>
         </button>
       </div>
 
@@ -238,6 +293,7 @@ export function GuidanceControlsBar({
         {/* Speak All Button Instructions */}
         <button
           type="button"
+          data-instant-action="true"
           onClick={onExplainAllButtons}
           aria-label="Explain All Buttons: hear a fast voice guide for every button and voice command"
           className="flex min-h-[54px] items-center justify-center gap-2 rounded-2xl border border-stone-300 bg-white px-3.5 py-3 text-sm font-bold text-stone-950 hover:bg-stone-100 dark:border-white/15 dark:bg-[#13171E] dark:text-stone-50 dark:hover:bg-[#1B212B] transition-transform active:scale-[0.98] whitespace-nowrap cursor-pointer"
@@ -249,6 +305,7 @@ export function GuidanceControlsBar({
         {/* Ask for Help Safety Support */}
         <button
           type="button"
+          data-instant-action="true"
           onClick={onAskForHelp}
           aria-label="Ask for Help: calm orientation guidance and caregiver location sharing"
           className="flex min-h-[54px] items-center justify-center gap-2 rounded-2xl border border-red-500/50 bg-red-600/10 px-3.5 py-3 text-sm font-bold text-red-700 hover:bg-red-600/20 dark:border-red-400/50 dark:bg-red-500/15 dark:text-red-300 dark:hover:bg-red-500/25 transition-transform active:scale-[0.98] whitespace-nowrap cursor-pointer"

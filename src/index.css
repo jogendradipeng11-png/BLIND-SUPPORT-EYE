@@ -25,6 +25,12 @@
   }
 }
 
+button[data-blind-armed="true"] {
+  outline: 3px solid #f59e0b !important;
+  outline-offset: 2px;
+  box-shadow: 0 0 0 6px rgba(245, 158, 11, 0.28);
+}
+
 .tabular-nums {
   font-variant-numeric: tabular-nums;
 }

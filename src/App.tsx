@@ -22,12 +22,16 @@ import {
   persistSavedRoutes,
 } from './lib/offlineRoutes';
 import {
+  calculateBearingDegrees,
+  cardinalFromBearing,
   downloadOfflineMapRegion,
+  haversineDistanceMeters,
   loadOfflineMapRegions,
   persistOfflineMapRegions,
   removeOfflineMapRegionCache,
 } from './lib/offlineMapStore';
 import {
+  SUPPORTED_LANGUAGES,
   detectSpokenLanguageSwitch,
   findLanguageByCode,
   getSpeechRecognitionLang,
@@ -52,6 +56,8 @@ import type {
   MapsGroundingResult,
   ModelRuntimeStatus,
   OfflineMapRegion,
+  RouteCoordinate,
+  RouteWaypoint,
   SampleCameraScene,
   SavedRoute,
   VisionAnalysisResult,
@@ -81,7 +87,20 @@ interface SpeechRecognitionLike {
 
 export default function App() {
   const [activeSection, setActiveSection] = useState<WorkspaceSection>('guidance');
+  const [routesSubView, setRoutesSubView] = useState<'memory' | 'maps'>('maps');
   const [isDarkTheme, setIsDarkTheme] = useState(true);
+  // Blind Safe-Tap Mode: 1st tap on any button speaks what it does + suggestion; 2nd tap runs it.
+  // Sighted/visible users keep instant 1-tap responsiveness when OFF.
+  const [blindSafeTapMode, setBlindSafeTapMode] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return false;
+    try {
+      return window.localStorage.getItem('clearway_blind_safe_tap_v1') === 'true';
+    } catch {
+      return false;
+    }
+  });
+  const armedButtonRef = useRef<HTMLButtonElement | null>(null);
+  const armedResetTimerRef = useRef<number | null>(null);
 
   // Camera & visual source state
   const [cameraMode, setCameraMode] = useState<CameraSourceMode>('sample');
@@ -177,10 +196,24 @@ export default function App() {
 
   const activeLanguage = findLanguageByCode(audioSettings.languageCode);
 
-  // Voice command recognition state
+  // Voice command & Gemini-Voice-style continuous hands-free recognition state
   const [isListening, setIsListening] = useState(false);
+  const [handsFreeVoice, setHandsFreeVoice] = useState(false);
+  const [isVoiceOrchestrating, setIsVoiceOrchestrating] = useState(false);
+  const [isAssistantSpeaking, setIsAssistantSpeaking] = useState(false);
+  const [lastAiActionLabel, setLastAiActionLabel] = useState<string | null>(null);
   const [transcriptPreview, setTranscriptPreview] = useState('');
   const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
+  const handsFreeVoiceRef = useRef(false);
+  const isListeningRef = useRef(false);
+  const isAssistantSpeakingRef = useRef(false);
+  const restartListenTimerRef = useRef<number | null>(null);
+  const startVoiceSessionRef = useRef<((silentTone?: boolean) => void) | null>(null);
+  const routeActionsRef = useRef<{
+    stepRoute: (delta: number) => void;
+    repeatRouteStep: () => void;
+  } | null>(null);
+
   const voiceSupported =
     typeof window !== 'undefined' &&
     Boolean(
@@ -195,6 +228,31 @@ export default function App() {
 
   const scanningLockRef = useRef(false);
   const lastSpokenAlertRef = useRef('');
+
+  const clearRestartListenTimer = useCallback(() => {
+    if (restartListenTimerRef.current !== null) {
+      window.clearTimeout(restartListenTimerRef.current);
+      restartListenTimerRef.current = null;
+    }
+  }, []);
+
+  const scheduleHandsFreeResume = useCallback(
+    (delayMs = 420) => {
+      clearRestartListenTimer();
+      if (!handsFreeVoiceRef.current) return;
+      restartListenTimerRef.current = window.setTimeout(() => {
+        restartListenTimerRef.current = null;
+        if (
+          handsFreeVoiceRef.current &&
+          !isAssistantSpeakingRef.current &&
+          !isListeningRef.current
+        ) {
+          startVoiceSessionRef.current?.(true);
+        }
+      }, delayMs);
+    },
+    [clearRestartListenTimer]
+  );
 
   const appendLog = useCallback(
     (
@@ -237,6 +295,18 @@ export default function App() {
       if (options?.logType) {
         appendLog(options.logType, text, options.urgency);
       }
+      // Pause active mic while ClearWay speaks so Hands-Free AI Voice never hears its own echo
+      clearRestartListenTimer();
+      isAssistantSpeakingRef.current = true;
+      setIsAssistantSpeaking(true);
+      if (isListeningRef.current && recognitionRef.current) {
+        try {
+          recognitionRef.current.stop();
+        } catch {
+          // Ignore stop race
+        }
+      }
+
       void audioEngine.speak(text, {
         priority: urgent ? 'urgent' : 'normal',
         rate: audioSettings.speechRate,
@@ -244,6 +314,15 @@ export default function App() {
         languageName: options?.overrideLanguageName ?? activeLanguage.name,
         useGeminiTts: audioSettings.voiceEngine === 'gemini',
         offlineMode,
+        onStart: () => {
+          isAssistantSpeakingRef.current = true;
+          setIsAssistantSpeaking(true);
+        },
+        onEnd: () => {
+          isAssistantSpeakingRef.current = false;
+          setIsAssistantSpeaking(false);
+          scheduleHandsFreeResume(380);
+        },
       });
     },
     [
@@ -252,7 +331,9 @@ export default function App() {
       appendLog,
       audioSettings.speechRate,
       audioSettings.voiceEngine,
+      clearRestartListenTimer,
       offlineMode,
+      scheduleHandsFreeResume,
     ]
   );
 
@@ -397,15 +478,24 @@ export default function App() {
     };
   }, []);
 
-  // Cleanup camera stream & speech on unmount
+  // Cleanup camera stream, recognition timers & speech on unmount
   useEffect(() => {
     return () => {
+      clearRestartListenTimer();
+      handsFreeVoiceRef.current = false;
+      if (recognitionRef.current) {
+        try {
+          recognitionRef.current.stop();
+        } catch {
+          // Ignore
+        }
+      }
       if (mediaStreamRef.current) {
         mediaStreamRef.current.getTracks().forEach((t) => t.stop());
       }
       audioEngine.stopSpeech();
     };
-  }, []);
+  }, [clearRestartListenTimer]);
 
   const stopLiveCamera = useCallback(() => {
     if (mediaStreamRef.current) {
@@ -1686,6 +1776,188 @@ export default function App() {
     });
   }, [audioSettings.spatialEarcons, speakMessage]);
 
+  // Toggle Blind Safe-Tap Mode (1st tap speaks button purpose & suggestion; 2nd tap runs it; instant for sighted when off)
+  const handleToggleBlindSafeTap = useCallback(() => {
+    setBlindSafeTapMode((prev) => {
+      const next = !prev;
+      try {
+        window.localStorage.setItem('clearway_blind_safe_tap_v1', String(next));
+      } catch {
+        // Ignore storage error
+      }
+      audioEngine.playModeToggleTone(next, audioSettings.spatialEarcons);
+      setLastAiActionLabel(next ? 'Blind Safe-Tap On' : 'Visible 1-Tap Mode');
+      speakMessage(
+        next
+          ? 'Blind Safe-Tap Mode turned on. Touch any button once to hear what it does and get a suggestion, then tap the same button again to activate it. Hands-Free AI Voice and Ask for Help always work on a single tap.'
+          : 'Visible 1-Tap Mode active. Every button now activates immediately on a single tap.',
+        { urgent: true, logType: 'system' }
+      );
+      return next;
+    });
+  }, [audioSettings.spatialEarcons, speakMessage]);
+
+  // Open the Close-Up Google-Maps-Style Street Map & Route Saver directly
+  const handleOpenCloseUpMap = useCallback(() => {
+    setRoutesSubView('maps');
+    setActiveSection('routes');
+    requestGpsFix();
+    setLastAiActionLabel('Opened Close-Up Map');
+    speakMessage(
+      'Opened Close-Up Street Map. Sighted helpers can zoom up to 19x and tap points to plot a route, or tap Record Walk to save your live GPS walking route directly on the map.',
+      { urgent: true, logType: 'maps' }
+    );
+  }, [requestGpsFix, speakMessage]);
+
+  // Save a plotted or GPS-recorded route directly from the Close-Up Street Map
+  const handleSaveMapRoute = useCallback(
+    (params: {
+      name: string;
+      destination: string;
+      coordinates: RouteCoordinate[];
+      totalMeters: number;
+    }) => {
+      const { name, destination: destName, coordinates, totalMeters } = params;
+      const now = Date.now();
+      const steps: RouteWaypoint[] = [];
+
+      for (let i = 0; i < coordinates.length - 1; i++) {
+        const from = coordinates[i];
+        const to = coordinates[i + 1];
+        const segMeters = Math.max(5, Math.round(haversineDistanceMeters(from, to)));
+        const bearing = calculateBearingDegrees(from, to);
+        const dirText = cardinalFromBearing(bearing);
+        const isFinalLeg = i === coordinates.length - 2;
+        steps.push({
+          id: `map-step-${now}-${i + 1}`,
+          instruction: isFinalLeg
+            ? `Walk ${segMeters} meters ${dirText} (${bearing} degrees) to arrive at ${destName}.`
+            : `Walk ${segMeters} meters ${dirText} (${bearing} degrees) toward waypoint ${i + 2}.`,
+          distanceMeters: segMeters,
+          targetBearing: bearing,
+          landmarkCue: isFinalLeg
+            ? `Destination ${destName} saved on close-up street map.`
+            : `Pin ${i + 2} at ${to.lat.toFixed(4)}, ${to.lng.toFixed(4)}.`,
+          lat: to.lat,
+          lng: to.lng,
+        });
+      }
+
+      const distanceText =
+        totalMeters >= 1000 ? `${(totalMeters / 1000).toFixed(2)} km` : `${totalMeters}m`;
+      const newRoute: SavedRoute = {
+        id: `map-route-${now}`,
+        name,
+        destination: destName,
+        totalDistanceText: distanceText,
+        estimatedMinutes: Math.max(1, Math.round(totalMeters / 75)),
+        cachedOffline: true,
+        coordinates,
+        steps:
+          steps.length > 0
+            ? steps
+            : [
+                {
+                  id: `map-step-${now}-1`,
+                  instruction: `Follow your saved street map route toward ${destName}.`,
+                  distanceMeters: Math.max(10, totalMeters),
+                  targetBearing: calibration.compassHeading ?? calibration.referenceBearing,
+                  landmarkCue: 'Saved directly on close-up map.',
+                },
+              ],
+      };
+
+      const updated = [newRoute, ...savedRoutes];
+      setSavedRoutes(updated);
+      persistSavedRoutes(updated);
+      setActiveRouteId(newRoute.id);
+      setActiveStepIndex(0);
+      setDestination(destName);
+      audioEngine.playRecalibrationChime(audioSettings);
+      speakMessage(
+        `Saved ${name} on the close-up map, ${distanceText} with ${steps.length} turn steps, cached offline. Step 1: ${newRoute.steps[0].instruction}`,
+        { urgent: false, logType: 'route' }
+      );
+    },
+    [
+      audioSettings,
+      calibration.compassHeading,
+      calibration.referenceBearing,
+      savedRoutes,
+      speakMessage,
+    ]
+  );
+
+  // Global Blind Safe-Tap Interceptor: protects blind users from accidental clicks on ANY button
+  // while leaving visible users on instant 1-tap when OFF (and keeping voice/help buttons instant always)
+  useEffect(() => {
+    const clearArmed = () => {
+      if (armedButtonRef.current) {
+        armedButtonRef.current.removeAttribute('data-blind-armed');
+        armedButtonRef.current = null;
+      }
+      if (armedResetTimerRef.current !== null) {
+        window.clearTimeout(armedResetTimerRef.current);
+        armedResetTimerRef.current = null;
+      }
+    };
+
+    if (!blindSafeTapMode) {
+      clearArmed();
+      return;
+    }
+
+    const handleCaptureClick = (e: MouseEvent) => {
+      const target = e.target as HTMLElement | null;
+      const btn = target?.closest('button') as HTMLButtonElement | null;
+      if (!btn || btn.disabled) return;
+      // Voice, Help, Replay, Guide & Safe-Tap toggle always fire on 1 tap
+      if (btn.getAttribute('data-instant-action') === 'true') {
+        clearArmed();
+        return;
+      }
+
+      if (armedButtonRef.current === btn) {
+        // Second tap confirms & runs the button!
+        clearArmed();
+        audioEngine.triggerHaptic([45, 30, 45], audioSettings.hapticFeedback);
+        return;
+      }
+
+      // First tap: do NOT run yet — highlight button, vibrate gently, and speak what it does + suggestion!
+      e.preventDefault();
+      e.stopPropagation();
+      clearArmed();
+      armedButtonRef.current = btn;
+      btn.setAttribute('data-blind-armed', 'true');
+      audioEngine.triggerHaptic([35], audioSettings.hapticFeedback);
+
+      const labelText = (
+        btn.getAttribute('aria-label') ||
+        btn.innerText ||
+        btn.textContent ||
+        'Button'
+      )
+        .replace(/\s+/g, ' ')
+        .trim();
+
+      speakMessage(
+        `${labelText}. Tap the same button again to activate, or speak to Hands-Free AI Voice.`,
+        { urgent: true }
+      );
+
+      armedResetTimerRef.current = window.setTimeout(() => {
+        clearArmed();
+      }, 6500);
+    };
+
+    document.addEventListener('click', handleCaptureClick, true);
+    return () => {
+      document.removeEventListener('click', handleCaptureClick, true);
+      clearArmed();
+    };
+  }, [audioSettings.hapticFeedback, blindSafeTapMode, speakMessage]);
+
   const handleToggleGuidance = useCallback(() => {
     setIsGuidanceActive((prev) => {
       const next = !prev;
@@ -1708,21 +1980,102 @@ export default function App() {
     });
   }, [destination, runSpatialScan, speakMessage]);
 
-  // Interpret multilingual spoken voice commands (English, Hindi, Hinglish & global intents)
-  const processSpokenCommand = useCallback(
-    (rawSpeech: string) => {
-      const clean = rawSpeech.trim();
-      const lower = clean.toLowerCase();
-      if (!clean) return;
+  // Speak clear, fast instructions for every button and voice shortcut
+  const handleExplainAllButtons = useCallback(() => {
+    setLastAiActionLabel('Explaining all buttons');
+    speakMessage(
+      'ClearWay Voice Guide. You do not need to search for buttons—just turn on Hands-Free AI Voice and speak naturally. Available controls: Start Hands-Free AI Voice listens continuously like Gemini Voice and runs any button for you. Scan Path checks obstacles left, ahead, and right. Lens Inspect reads signs and text aloud. Recalibrate locks your compass direction—you can also double tap the camera. Online or Offline Mode switches between 62 cloud models and your local offline cached models. Where Am I checks your saved indoor or outdoor places. Ask for Help gives calm emergency orientation. You can say things like: What is ahead, Read signs, Save this place as Kitchen, Take me to Pharmacy, Next step, Flip camera, Switch to Hindi, or Stop.',
+      { urgent: false, logType: 'system' }
+    );
+  }, [speakMessage]);
 
-      // 1. Voice-triggered language switching (e.g. "Hindi mein bolo", "Speak in Tamil")
+  // Execute a destination change cleanly (shared by local voice fallback & AI orchestrator)
+  const applySpokenDestination = useCallback(
+    (newDest: string, skipIntroSpeech = false) => {
+      const cleanDest = newDest.trim();
+      if (!cleanDest) return;
+      setDestination(cleanDest);
+
+      const matchedMem = matchMemoryBySpokenQuery(cleanDest, memories);
+      if (matchedMem) {
+        handleOpenAndGuideMemory(matchedMem);
+        window.setTimeout(() => {
+          void runSpatialScan({ manualTrigger: true });
+        }, 350);
+        return;
+      }
+
+      const matchedRoute = savedRoutes.find(
+        (r) =>
+          r.destination.toLowerCase().includes(cleanDest.toLowerCase()) ||
+          r.name.toLowerCase().includes(cleanDest.toLowerCase())
+      );
+      if (matchedRoute) {
+        setActiveRouteId(matchedRoute.id);
+        setActiveStepIndex(0);
+        if (!skipIntroSpeech) {
+          speakMessage(
+            `Destination set to ${matchedRoute.destination}. Saved offline route loaded. Step 1: ${matchedRoute.steps[0].instruction}`,
+            { urgent: true, logType: 'route' }
+          );
+        }
+      } else if (!offlineMode) {
+        setActiveSection('routes');
+        void handleSearchMapsGrounding(`Walking directions and accessible landmarks to ${cleanDest}`);
+      } else if (!skipIntroSpeech) {
+        speakMessage(
+          `Destination set to ${cleanDest}. Scanning camera eyes offline to guide your safest path.`,
+          { urgent: true, logType: 'route' }
+        );
+      }
+      window.setTimeout(() => {
+        void runSpatialScan({ manualTrigger: true });
+      }, 350);
+    },
+    [
+      handleOpenAndGuideMemory,
+      handleSearchMapsGrounding,
+      memories,
+      offlineMode,
+      runSpatialScan,
+      savedRoutes,
+      speakMessage,
+    ]
+  );
+
+  // Instant offline/local fallback voice command router
+  const runLocalSpokenCommand = useCallback(
+    (clean: string) => {
+      const lower = clean.toLowerCase();
+
+      if (
+        lower.includes('explain button') ||
+        lower.includes('what button') ||
+        lower.includes('guide button') ||
+        lower.includes('how to use') ||
+        lower.includes('button')
+      ) {
+        handleExplainAllButtons();
+        return;
+      }
+
+      if (lower.includes('safe tap') || lower.includes('blind mode') || lower.includes('double tap button')) {
+        handleToggleBlindSafeTap();
+        return;
+      }
+
+      if (lower.includes('close up map') || lower.includes('street map') || lower.includes('open map') || lower.includes('google map')) {
+        handleOpenCloseUpMap();
+        return;
+      }
+
       const switchedLang = detectSpokenLanguageSwitch(clean);
       if (switchedLang) {
+        setLastAiActionLabel(`Language: ${switchedLang.name}`);
         handleSelectLanguage(switchedLang.code);
         return;
       }
 
-      // 2. Help / Emergency
       if (
         lower.includes('help') ||
         lower.includes('emergency') ||
@@ -1730,11 +2083,11 @@ export default function App() {
         lower.includes('मदद') ||
         lower.includes('बचाओ')
       ) {
+        setLastAiActionLabel('Opening Ask for Help');
         void handleAskForHelp();
         return;
       }
 
-      // 3. Real-time Location Memory Recall ("Where am I?" / "Main kahan khada hoon?")
       if (
         lower.includes('where am i') ||
         lower.includes('my location') ||
@@ -1745,21 +2098,21 @@ export default function App() {
         lower.includes('कहां खड़ा') ||
         lower.includes('recall place')
       ) {
+        setLastAiActionLabel('Checking Location Memory');
         void handleRecallWhereAmI();
         return;
       }
 
-      // 4. Save Current Place to Location Memory ("Save this place as Kitchen" / "Save Bedroom")
       const savePlaceMatch = clean.match(
         /(?:save this place as|remember this place as|record this place as|save room|save place|सेव करो)\s+(.+)/i
       );
       if (savePlaceMatch && savePlaceMatch[1]) {
         const placeName = savePlaceMatch[1].trim();
+        setLastAiActionLabel(`Saving place: ${placeName}`);
         handleRecordCurrentPlace(placeName, inferEnvironmentType(placeName), '');
         return;
       }
 
-      // 5. Open a previously recorded indoor/outdoor place directly by name
       if (
         lower.includes('open ') ||
         lower.includes('record') ||
@@ -1768,13 +2121,45 @@ export default function App() {
       ) {
         const matchedMem = matchMemoryBySpokenQuery(clean, memories);
         if (matchedMem) {
+          setLastAiActionLabel(`Opened ${matchedMem.name}`);
           handleOpenAndGuideMemory(matchedMem);
           return;
         }
       }
 
       if (lower.includes('recalibrate') || lower.includes('calibrate')) {
+        setLastAiActionLabel('Recalibrating compass');
         handleRecalibrate();
+        return;
+      }
+
+      if (lower.includes('flip camera') || lower.includes('switch camera') || lower.includes('front camera')) {
+        setLastAiActionLabel('Flipping camera lens');
+        void startLiveCamera(facingMode === 'environment' ? 'user' : 'environment');
+        return;
+      }
+
+      if (lower.includes('start camera') || lower.includes('open camera') || lower.includes('live camera')) {
+        setLastAiActionLabel('Starting live camera');
+        void startLiveCamera(facingMode);
+        return;
+      }
+
+      if (lower.includes('next step') || lower.includes('next turn')) {
+        setLastAiActionLabel('Next route step');
+        routeActionsRef.current?.stepRoute(1);
+        return;
+      }
+
+      if (lower.includes('previous step') || lower.includes('prev step') || lower.includes('back step')) {
+        setLastAiActionLabel('Previous route step');
+        routeActionsRef.current?.stepRoute(-1);
+        return;
+      }
+
+      if (lower.includes('repeat step') || lower.includes('say step again')) {
+        setLastAiActionLabel('Repeating step');
+        routeActionsRef.current?.repeatRouteStep();
         return;
       }
 
@@ -1786,16 +2171,19 @@ export default function App() {
         lower.includes('pahunch gaya') ||
         lower.includes('पहुंच गया')
       ) {
+        setLastAiActionLabel('Saving completed route');
         handleCompleteRouteAndAutoSave();
         return;
       }
 
       if (lower.includes('lens') || lower.includes('read sign') || lower.includes('read text') || lower.includes('पढ़ो')) {
+        setLastAiActionLabel('Reading signs (Lens)');
         void handleLensInspect(clean);
         return;
       }
 
       if (lower.includes('download map') || lower.includes('offline map')) {
+        setLastAiActionLabel('Opened Offline Maps');
         setActiveSection('routes');
         speakMessage('Opened Offline Maps panel. Select a region and tap Download Offline Map.', {
           urgent: true,
@@ -1803,25 +2191,35 @@ export default function App() {
         return;
       }
 
+      if (lower.includes('download model') || lower.includes('cache model') || lower.includes('local model')) {
+        setLastAiActionLabel('Caching offline AI model');
+        setActiveSection('audio');
+        void handleCacheWebModel('local-coco-ssd-lite');
+        return;
+      }
+
       if (lower.includes('offline mode') || lower.includes('go offline')) {
+        setLastAiActionLabel('Offline Mode On');
         if (!offlineMode) handleToggleOfflineMode();
         else speakMessage('Offline Mode is already active.', { urgent: true });
         return;
       }
 
       if (lower.includes('online mode') || lower.includes('go online')) {
+        setLastAiActionLabel('Online Mode On');
         if (offlineMode) handleToggleOfflineMode();
         else speakMessage('Online Mode is already active.', { urgent: true });
         return;
       }
 
-      if (lower === 'stop' || lower.includes('pause guidance') || lower === 'रुको') {
-        if (isGuidanceActive) handleToggleGuidance();
-        else audioEngine.stopSpeech();
+      if (lower.includes('scan') || lower.includes('check path') || lower.includes('check obstacle')) {
+        setLastAiActionLabel('Scanning path');
+        void runSpatialScan({ manualTrigger: true });
         return;
       }
 
       if (lower.includes('start guidance') || lower.includes('resume guidance') || lower.includes('शुरू करो')) {
+        setLastAiActionLabel('Continuous Guidance On');
         if (!isGuidanceActive) handleToggleGuidance();
         else void runSpatialScan({ manualTrigger: true });
         return;
@@ -1833,6 +2231,7 @@ export default function App() {
         lower.includes('describe everything') ||
         lower.includes('सामने क्या है')
       ) {
+        setLastAiActionLabel('Reading all objects');
         setActiveSection('objects');
         handleReadAllObjects();
         return;
@@ -1842,154 +2241,521 @@ export default function App() {
         /(?:take me to|navigate to|guide me to|directions to|go to|find nearest|ले चलो)\s+(.+)/i
       );
       if (navMatch && navMatch[1]) {
-        const newDest = navMatch[1].trim();
-        setDestination(newDest);
-
-        // First check if it matches a recorded indoor/outdoor Location Memory!
-        const matchedMem = matchMemoryBySpokenQuery(newDest, memories);
-        if (matchedMem) {
-          handleOpenAndGuideMemory(matchedMem);
-          window.setTimeout(() => {
-            void runSpatialScan({ manualTrigger: true });
-          }, 350);
-          return;
-        }
-
-        const matchedRoute = savedRoutes.find(
-          (r) =>
-            r.destination.toLowerCase().includes(newDest.toLowerCase()) ||
-            r.name.toLowerCase().includes(newDest.toLowerCase())
-        );
-        if (matchedRoute) {
-          setActiveRouteId(matchedRoute.id);
-          setActiveStepIndex(0);
-          speakMessage(
-            `Destination set to ${matchedRoute.destination}. Saved offline route loaded. Step 1: ${matchedRoute.steps[0].instruction}`,
-            { urgent: true, logType: 'route' }
-          );
-        } else if (!offlineMode) {
-          setActiveSection('routes');
-          void handleSearchMapsGrounding(`Walking directions and accessible landmarks to ${newDest}`);
-        } else {
-          speakMessage(
-            `Destination set to ${newDest}. Scanning camera eyes offline to guide your safest path.`,
-            { urgent: true, logType: 'route' }
-          );
-        }
-        window.setTimeout(() => {
-          void runSpatialScan({ manualTrigger: true });
-        }, 350);
+        setLastAiActionLabel(`Navigating to ${navMatch[1].trim()}`);
+        applySpokenDestination(navMatch[1].trim());
         return;
       }
 
-      // Otherwise answer any spoken question directly with Jarvis Camera Eyes in user's language
+      setLastAiActionLabel('Answering from camera');
       void handleAskCamera(clean);
     },
     [
+      applySpokenDestination,
+      facingMode,
       handleAskCamera,
       handleAskForHelp,
+      handleCacheWebModel,
       handleCompleteRouteAndAutoSave,
+      handleExplainAllButtons,
       handleLensInspect,
       handleOpenAndGuideMemory,
+      handleOpenCloseUpMap,
       handleReadAllObjects,
       handleRecalibrate,
       handleRecallWhereAmI,
       handleRecordCurrentPlace,
-      handleSearchMapsGrounding,
       handleSelectLanguage,
+      handleToggleBlindSafeTap,
       handleToggleGuidance,
       handleToggleOfflineMode,
       isGuidanceActive,
       memories,
       offlineMode,
       runSpatialScan,
+      speakMessage,
+      startLiveCamera,
+    ]
+  );
+
+  // Full Gemini-Voice-Style AI Orchestrator: listens naturally, sees camera, speaks & executes ANY button/instruction!
+  const processSpokenCommand = useCallback(
+    async (rawSpeech: string) => {
+      const clean = rawSpeech.trim();
+      const lower = clean.toLowerCase();
+      if (!clean) return;
+
+      // Instant 0ms safety & hands-free voice stop overrides
+      if (
+        lower.includes('hands free off') ||
+        lower.includes('stop hands free') ||
+        lower.includes('turn off voice') ||
+        lower.includes('stop voice assistant')
+      ) {
+        handsFreeVoiceRef.current = false;
+        setHandsFreeVoice(false);
+        clearRestartListenTimer();
+        setLastAiActionLabel('Hands-Free Voice Off');
+        speakMessage('Hands-Free AI Voice turned off. Tap Start Hands-Free AI Voice whenever you want me back.', {
+          urgent: true,
+          logType: 'system',
+        });
+        return;
+      }
+
+      if (lower === 'stop' || lower.includes('pause guidance') || lower === 'रुको') {
+        setLastAiActionLabel('Paused');
+        if (isGuidanceActive) {
+          handleToggleGuidance();
+        } else {
+          audioEngine.stopSpeech();
+          isAssistantSpeakingRef.current = false;
+          setIsAssistantSpeaking(false);
+          scheduleHandsFreeResume(450);
+        }
+        return;
+      }
+
+      // If Offline Mode is enabled, use instant local multilingual command & local Web-Cache vision handler
+      if (offlineMode) {
+        runLocalSpokenCommand(clean);
+        return;
+      }
+
+      setIsVoiceOrchestrating(true);
+      setApiNotice(null);
+
+      try {
+        const frame = captureCurrentFrame();
+        const res = await fetch('/api/voice/orchestrate', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            transcript: clean,
+            imageBase64: frame?.dataUrl,
+            mimeType: 'image/jpeg',
+            destination,
+            offlineMode,
+            isGuidanceActive,
+            activeSection,
+            cameraMode,
+            headingDegrees: calibration.compassHeading ?? calibration.referenceBearing,
+            language: activeLanguage.name,
+            model: audioSettings.cloudVisionModel,
+            autoFailover: audioSettings.autoQuotaFailover,
+            savedPlacesSummary: memories.slice(0, 10).map((m) => ({
+              name: m.name,
+              environment: m.environment,
+            })),
+            savedRoutesSummary: savedRoutes.slice(0, 8).map((r) => ({
+              name: r.name,
+              destination: r.destination,
+            })),
+          }),
+        });
+
+        if (!res.ok) {
+          throw new Error(`Voice orchestrator error ${res.status}`);
+        }
+
+        const data = (await res.json()) as {
+          action: string;
+          actionTarget?: string;
+          actionSummary?: string;
+          spokenResponse: string;
+          urgentInstruction?: string;
+          safestPathDirection?: VisionAnalysisResult['safestPathDirection'];
+          environmentType?: EnvironmentType;
+        };
+
+        void fetchModelRuntimeStatus();
+        setLastAiActionLabel(data.actionSummary || data.action.replace(/_/g, ' '));
+
+        // Update side panel instruction immediately if AI returned a live visual cue
+        if (data.urgentInstruction && data.urgentInstruction.trim()) {
+          setAnalysis((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  urgentAlert: data.urgentInstruction!.trim(),
+                  safestPathDirection: data.safestPathDirection || prev.safestPathDirection,
+                }
+              : prev
+          );
+        }
+
+        const target = (data.actionTarget || '').trim();
+        const reply = (data.spokenResponse || '').trim();
+
+        switch (data.action) {
+          case 'scan_path':
+            if (reply) speakMessage(reply, { urgent: true, logType: 'system' });
+            void runSpatialScan({ manualTrigger: true });
+            break;
+
+          case 'start_guidance':
+            if (!isGuidanceActive) {
+              handleToggleGuidance();
+            } else {
+              if (reply) speakMessage(reply, { urgent: true, logType: 'system' });
+              void runSpatialScan({ manualTrigger: true });
+            }
+            break;
+
+          case 'stop_guidance':
+            if (isGuidanceActive) handleToggleGuidance();
+            else if (reply) speakMessage(reply, { urgent: true, logType: 'system' });
+            break;
+
+          case 'lens_inspect':
+            if (reply) speakMessage(reply, { urgent: true, logType: 'system' });
+            void handleLensInspect(target || clean);
+            break;
+
+          case 'recalibrate':
+            handleRecalibrate();
+            break;
+
+          case 'where_am_i':
+            void handleRecallWhereAmI();
+            break;
+
+          case 'save_place': {
+            const placeName = target || 'Saved Spot';
+            handleRecordCurrentPlace(
+              placeName,
+              data.environmentType || inferEnvironmentType(placeName),
+              ''
+            );
+            break;
+          }
+
+          case 'open_memory': {
+            const mem = matchMemoryBySpokenQuery(target || clean, memories);
+            if (mem) {
+              handleOpenAndGuideMemory(mem);
+            } else {
+              setActiveSection('routes');
+              if (reply) speakMessage(reply, { urgent: false, logType: 'route' });
+            }
+            break;
+          }
+
+          case 'set_destination':
+            if (reply) speakMessage(reply, { urgent: true, logType: 'route' });
+            if (target) applySpokenDestination(target, true);
+            break;
+
+          case 'read_all_objects':
+            setActiveSection('objects');
+            handleReadAllObjects();
+            break;
+
+          case 'toggle_offline':
+            if (target === 'offline' && !offlineMode) handleToggleOfflineMode();
+            else if (target === 'online' && offlineMode) handleToggleOfflineMode();
+            else if (target !== 'offline' && target !== 'online') handleToggleOfflineMode();
+            else if (reply) speakMessage(reply, { urgent: true, logType: 'system' });
+            break;
+
+          case 'ask_help':
+            void handleAskForHelp();
+            break;
+
+          case 'complete_route':
+            handleCompleteRouteAndAutoSave();
+            break;
+
+          case 'next_step':
+            routeActionsRef.current?.stepRoute(1);
+            break;
+
+          case 'prev_step':
+            routeActionsRef.current?.stepRoute(-1);
+            break;
+
+          case 'repeat_step':
+            routeActionsRef.current?.repeatRouteStep();
+            break;
+
+          case 'switch_language': {
+            const lowerTarget = target.toLowerCase();
+            const foundLang =
+              SUPPORTED_LANGUAGES.find(
+                (l) =>
+                  l.code.toLowerCase() === lowerTarget ||
+                  l.name.toLowerCase().includes(lowerTarget) ||
+                  l.nativeLabel.toLowerCase().includes(lowerTarget)
+              ) || detectSpokenLanguageSwitch(clean);
+            if (foundLang) {
+              handleSelectLanguage(foundLang.code);
+            } else if (reply) {
+              speakMessage(reply, { urgent: false, logType: 'system' });
+            }
+            break;
+          }
+
+          case 'start_camera':
+            void startLiveCamera(facingMode);
+            break;
+
+          case 'flip_camera':
+            void startLiveCamera(facingMode === 'environment' ? 'user' : 'environment');
+            break;
+
+          case 'open_tab': {
+            const validTab: WorkspaceSection =
+              target === 'objects' || target === 'routes' || target === 'audio'
+                ? target
+                : 'guidance';
+            setActiveSection(validTab);
+            if (reply) speakMessage(reply, { urgent: false, logType: 'system' });
+            break;
+          }
+
+          case 'cache_offline_model':
+            setActiveSection('audio');
+            void handleCacheWebModel('local-coco-ssd-lite');
+            break;
+
+          case 'open_map':
+            handleOpenCloseUpMap();
+            break;
+
+          case 'toggle_safe_tap':
+            if (target === 'on' && !blindSafeTapMode) handleToggleBlindSafeTap();
+            else if (target === 'off' && blindSafeTapMode) handleToggleBlindSafeTap();
+            else if (target !== 'on' && target !== 'off') handleToggleBlindSafeTap();
+            else if (reply) speakMessage(reply, { urgent: true, logType: 'system' });
+            break;
+
+          case 'explain_buttons':
+            if (reply && reply.length > 60) {
+              speakMessage(reply, { urgent: false, logType: 'system' });
+            } else {
+              handleExplainAllButtons();
+            }
+            break;
+
+          case 'answer_camera':
+          case 'none':
+          default:
+            if (reply) {
+              speakMessage(reply, { urgent: false, logType: 'answer' });
+            } else {
+              runLocalSpokenCommand(clean);
+            }
+            break;
+        }
+      } catch {
+        // Seamless automatic fallback to local multilingual command & offline vision handler
+        runLocalSpokenCommand(clean);
+      } finally {
+        setIsVoiceOrchestrating(false);
+      }
+    },
+    [
+      activeLanguage.name,
+      activeSection,
+      applySpokenDestination,
+      audioSettings.autoQuotaFailover,
+      audioSettings.cloudVisionModel,
+      blindSafeTapMode,
+      calibration.compassHeading,
+      calibration.referenceBearing,
+      cameraMode,
+      captureCurrentFrame,
+      clearRestartListenTimer,
+      destination,
+      facingMode,
+      fetchModelRuntimeStatus,
+      handleAskForHelp,
+      handleCacheWebModel,
+      handleCompleteRouteAndAutoSave,
+      handleExplainAllButtons,
+      handleLensInspect,
+      handleOpenAndGuideMemory,
+      handleOpenCloseUpMap,
+      handleReadAllObjects,
+      handleRecalibrate,
+      handleRecallWhereAmI,
+      handleRecordCurrentPlace,
+      handleSelectLanguage,
+      handleToggleBlindSafeTap,
+      handleToggleGuidance,
+      handleToggleOfflineMode,
+      isGuidanceActive,
+      memories,
+      offlineMode,
+      runLocalSpokenCommand,
+      runSpatialScan,
       savedRoutes,
+      scheduleHandsFreeResume,
+      speakMessage,
+      startLiveCamera,
+    ]
+  );
+
+  // Core reusable SpeechRecognition session starter (supports both 1-tap & continuous Hands-Free AI Voice)
+  const startVoiceSession = useCallback(
+    (silentTone = false) => {
+      if (isListeningRef.current) return;
+
+      const SpeechRecCtor =
+        (window as unknown as { SpeechRecognition?: new () => SpeechRecognitionLike })
+          .SpeechRecognition ||
+        (window as unknown as { webkitSpeechRecognition?: new () => SpeechRecognitionLike })
+          .webkitSpeechRecognition;
+
+      if (!SpeechRecCtor) {
+        handsFreeVoiceRef.current = false;
+        setHandsFreeVoice(false);
+        setActiveSection('guidance');
+        const input = document.getElementById('ask-camera-input');
+        input?.focus();
+        speakMessage(
+          'Browser speech recognition is unavailable here. Focus moved to the Ask Camera text box.',
+          { urgent: true }
+        );
+        return;
+      }
+
+      if (!silentTone) {
+        audioEngine.stopSpeech();
+        isAssistantSpeakingRef.current = false;
+        setIsAssistantSpeaking(false);
+        audioEngine.playMicTone(true, audioSettings.spatialEarcons);
+      }
+
+      const rec = new SpeechRecCtor();
+      rec.lang = getSpeechRecognitionLang(audioSettings.languageCode);
+      rec.continuous = false;
+      rec.interimResults = true;
+
+      let finalSpoken = '';
+      let hadFatalError = false;
+
+      rec.onresult = (event) => {
+        let interim = '';
+        for (let i = event.resultIndex; i < event.results.length; i++) {
+          const chunk = event.results[i][0].transcript;
+          if (event.results[i].isFinal) {
+            finalSpoken += chunk;
+          } else {
+            interim += chunk;
+          }
+        }
+        setTranscriptPreview((finalSpoken || interim).trim());
+      };
+
+      rec.onerror = (event) => {
+        isListeningRef.current = false;
+        setIsListening(false);
+        if (event.error === 'not-allowed' || event.error === 'service-not-allowed') {
+          hadFatalError = true;
+          handsFreeVoiceRef.current = false;
+          setHandsFreeVoice(false);
+          clearRestartListenTimer();
+          speakMessage(
+            'Microphone permission is blocked. Please allow microphone access to use Hands-Free AI Voice.',
+            { urgent: true }
+          );
+        } else if (event.error !== 'no-speech' && event.error !== 'aborted' && !handsFreeVoiceRef.current) {
+          speakMessage(
+            'Microphone could not capture speech. Please try again or type your question.',
+            { urgent: true }
+          );
+        }
+      };
+
+      rec.onend = () => {
+        isListeningRef.current = false;
+        setIsListening(false);
+        if (!silentTone && !handsFreeVoiceRef.current) {
+          audioEngine.playMicTone(false, audioSettings.spatialEarcons);
+        }
+        const captured = finalSpoken.trim();
+        if (captured) {
+          void processSpokenCommand(captured);
+        } else if (!hadFatalError && handsFreeVoiceRef.current && !isAssistantSpeakingRef.current) {
+          // Smoothly resume listening in Hands-Free AI Voice mode after silence timeout
+          scheduleHandsFreeResume(480);
+        }
+      };
+
+      recognitionRef.current = rec;
+      if (!silentTone) {
+        setTranscriptPreview('');
+      }
+      isListeningRef.current = true;
+      setIsListening(true);
+      try {
+        rec.start();
+      } catch {
+        isListeningRef.current = false;
+        setIsListening(false);
+      }
+    },
+    [
+      audioSettings.languageCode,
+      audioSettings.spatialEarcons,
+      clearRestartListenTimer,
+      processSpokenCommand,
+      scheduleHandsFreeResume,
       speakMessage,
     ]
   );
 
-  // Multilingual Voice Recognition Toggle
-  const handleToggleVoiceCommand = useCallback(() => {
-    if (isListening && recognitionRef.current) {
-      recognitionRef.current.stop();
-      setIsListening(false);
-      audioEngine.playMicTone(false, audioSettings.spatialEarcons);
-      return;
-    }
+  useEffect(() => {
+    startVoiceSessionRef.current = startVoiceSession;
+  }, [startVoiceSession]);
 
-    const SpeechRecCtor =
-      (window as unknown as { SpeechRecognition?: new () => SpeechRecognitionLike })
-        .SpeechRecognition ||
-      (window as unknown as { webkitSpeechRecognition?: new () => SpeechRecognitionLike })
-        .webkitSpeechRecognition;
-
-    if (!SpeechRecCtor) {
-      setActiveSection('guidance');
-      const input = document.getElementById('ask-camera-input');
-      input?.focus();
-      speakMessage(
-        'Browser speech recognition is unavailable here. Focus moved to the Ask Camera text box.',
-        { urgent: true }
-      );
-      return;
-    }
-
-    audioEngine.stopSpeech();
-    audioEngine.playMicTone(true, audioSettings.spatialEarcons);
-
-    const rec = new SpeechRecCtor();
-    rec.lang = getSpeechRecognitionLang(audioSettings.languageCode);
-    rec.continuous = false;
-    rec.interimResults = true;
-
-    let finalSpoken = '';
-
-    rec.onresult = (event) => {
-      let interim = '';
-      for (let i = event.resultIndex; i < event.results.length; i++) {
-        const chunk = event.results[i][0].transcript;
-        if (event.results[i].isFinal) {
-          finalSpoken += chunk;
-        } else {
-          interim += chunk;
+  // Toggle Continuous Gemini-Voice-Style Hands-Free AI Voice Mode
+  const handleToggleHandsFreeVoice = useCallback(() => {
+    if (handsFreeVoiceRef.current) {
+      handsFreeVoiceRef.current = false;
+      setHandsFreeVoice(false);
+      clearRestartListenTimer();
+      if (isListeningRef.current && recognitionRef.current) {
+        try {
+          recognitionRef.current.stop();
+        } catch {
+          // Ignore
         }
       }
-      setTranscriptPreview((finalSpoken || interim).trim());
-    };
-
-    rec.onerror = (event) => {
-      setIsListening(false);
-      if (event.error !== 'no-speech' && event.error !== 'aborted') {
-        speakMessage(
-          'Microphone could not capture speech. Please try again or type your question.',
-          { urgent: true }
-        );
-      }
-    };
-
-    rec.onend = () => {
+      isListeningRef.current = false;
       setIsListening(false);
       audioEngine.playMicTone(false, audioSettings.spatialEarcons);
-      if (finalSpoken.trim()) {
-        processSpokenCommand(finalSpoken.trim());
-      }
-    };
-
-    recognitionRef.current = rec;
-    setTranscriptPreview('');
-    setIsListening(true);
-    try {
-      rec.start();
-    } catch {
-      setIsListening(false);
+      setLastAiActionLabel('Hands-Free Voice Off');
+      speakMessage('Hands-Free AI Voice paused.', { urgent: true, logType: 'system' });
+      return;
     }
-  }, [
-    audioSettings.languageCode,
-    audioSettings.spatialEarcons,
-    isListening,
-    processSpokenCommand,
-    speakMessage,
-  ]);
+
+    handsFreeVoiceRef.current = true;
+    setHandsFreeVoice(true);
+    setLastAiActionLabel('Hands-Free Voice On');
+    audioEngine.playMicTone(true, audioSettings.spatialEarcons);
+    speakMessage(
+      'Hands-Free AI Voice is on. Speak naturally anytime—I can check your camera, guide your turns, explain buttons, and press any control for you.',
+      { urgent: true, logType: 'system' }
+    );
+  }, [audioSettings.spatialEarcons, clearRestartListenTimer, speakMessage]);
+
+  // 1-Tap Single Voice Command (or interrupt & speak immediately)
+  const handleToggleVoiceCommand = useCallback(() => {
+    if (isListeningRef.current && recognitionRef.current) {
+      clearRestartListenTimer();
+      try {
+        recognitionRef.current.stop();
+      } catch {
+        // Ignore
+      }
+      isListeningRef.current = false;
+      setIsListening(false);
+      audioEngine.playMicTone(false, audioSettings.spatialEarcons);
+      return;
+    }
+    startVoiceSession(false);
+  }, [audioSettings.spatialEarcons, clearRestartListenTimer, startVoiceSession]);
 
   const handleSelectSampleScene = useCallback(
     (scene: SampleCameraScene) => {
@@ -2084,6 +2850,13 @@ export default function App() {
     );
   }, [activeRouteId, activeStepIndex, savedRoutes, speakMessage]);
 
+  useEffect(() => {
+    routeActionsRef.current = {
+      stepRoute: handleStepRoute,
+      repeatRouteStep: handleRepeatRouteStep,
+    };
+  }, [handleRepeatRouteStep, handleStepRoute]);
+
   const handleSaveCustomRoute = useCallback(
     (name: string, dest: string, notes: string) => {
       const bearing = calibration.compassHeading ?? calibration.referenceBearing;
@@ -2168,17 +2941,25 @@ export default function App() {
       } else if (key === 'a') {
         e.preventDefault();
         handleReadAllObjects();
+      } else if (key === 'f') {
+        e.preventDefault();
+        handleToggleHandsFreeVoice();
+      } else if (key === 'b') {
+        e.preventDefault();
+        handleExplainAllButtons();
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [
     handleAskForHelp,
+    handleExplainAllButtons,
     handleLensInspect,
     handleReadAllObjects,
     handleRecallWhereAmI,
     handleRecalibrate,
     handleToggleGuidance,
+    handleToggleHandsFreeVoice,
     handleToggleOfflineMode,
     handleToggleVoiceCommand,
     runSpatialScan,
@@ -2286,24 +3067,26 @@ export default function App() {
               onSelectSampleScene={handleSelectSampleScene}
               onUploadImage={handleUploadImage}
               onDoubleTapRecalibrate={handleRecalibrate}
-              onReplayAlert={() => {
-                const text =
-                  analysis?.urgentAlert ||
-                  lastSpokenAlertRef.current ||
-                  'No voice alert yet. Tap Scan Path or Lens Inspect to analyze your view.';
-                speakMessage(text, { urgent: true });
-              }}
             />
 
             <GuidanceControlsBar
               isListening={isListening}
+              handsFreeVoice={handsFreeVoice}
+              blindSafeTapMode={blindSafeTapMode}
+              isVoiceOrchestrating={isVoiceOrchestrating}
+              isAssistantSpeaking={isAssistantSpeaking}
+              lastAiActionLabel={lastAiActionLabel}
               voiceSupported={voiceSupported}
               transcriptPreview={transcriptPreview}
               isScanning={isScanning}
               isLensInspecting={isLensInspecting}
               offlineMode={offlineMode}
               isCalibrating={calibration.isCalibrating}
+              onToggleHandsFreeVoice={handleToggleHandsFreeVoice}
+              onToggleBlindSafeTap={handleToggleBlindSafeTap}
               onToggleVoiceCommand={handleToggleVoiceCommand}
+              onExplainAllButtons={handleExplainAllButtons}
+              onOpenCloseUpMap={handleOpenCloseUpMap}
               onScanNow={() => void runSpatialScan({ manualTrigger: true })}
               onLensInspect={() => void handleLensInspect()}
               onRecalibrate={handleRecalibrate}
@@ -2312,7 +3095,7 @@ export default function App() {
             />
           </div>
 
-          {/* Right Column: Multilingual Jarvis Guidance, Objects, Location Memory, Offline Maps & Free/Local Models */}
+          {/* Right Column: Live Side Instructions, AI Voice Companion, Close-Up Street Map, Location Memory & 62 Models */}
           <div className="lg:col-span-5">
             <SurroundingsPanel
               activeSection={activeSection}
@@ -2354,6 +3137,9 @@ export default function App() {
               onDeleteMemory={handleDeleteMemory}
               gpsLatitude={calibration.gpsLatitude}
               gpsLongitude={calibration.gpsLongitude}
+              compassHeading={calibration.compassHeading}
+              routesSubView={routesSubView}
+              onChangeRoutesSubView={setRoutesSubView}
               downloadedRegions={downloadedRegions}
               isDownloadingRegion={isDownloadingRegion}
               downloadProgress={downloadProgress}
@@ -2362,6 +3148,7 @@ export default function App() {
               onDownloadRegion={(params) => void handleDownloadOfflineRegion(params)}
               onDeleteRegion={(region) => void handleDeleteOfflineRegion(region)}
               onSelectRegionForOfflineUse={handleSelectRegionForOfflineUse}
+              onSaveMapRoute={handleSaveMapRoute}
               onSearchMapsGrounding={(q, lat, lng) => void handleSearchMapsGrounding(q, lat, lng)}
               onRequestCurrentGps={requestGpsFix}
               modelStatus={modelStatus}
@@ -2371,6 +3158,20 @@ export default function App() {
               onCacheWebModel={(id) => void handleCacheWebModel(id)}
               onClearWebModelCache={() => void handleClearWebModelCache()}
               onRefreshModelStatus={() => void fetchModelRuntimeStatus()}
+              isGuidanceActive={isGuidanceActive}
+              handsFreeVoice={handsFreeVoice}
+              isListening={isListening}
+              isVoiceOrchestrating={isVoiceOrchestrating}
+              isAssistantSpeaking={isAssistantSpeaking}
+              lastAiActionLabel={lastAiActionLabel}
+              onReplayAlert={() => {
+                const text =
+                  analysis?.urgentAlert ||
+                  lastSpokenAlertRef.current ||
+                  'No voice alert yet. Turn on Hands-Free AI Voice or tap Scan Path to hear instructions.';
+                speakMessage(text, { urgent: true });
+              }}
+              onExplainAllButtons={handleExplainAllButtons}
             />
           </div>
         </div>

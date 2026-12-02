@@ -1,6 +1,14 @@
 import React, { useState } from 'react';
 import {
   AlertTriangle,
+  ArrowDownLeft,
+  ArrowDownRight,
+  ArrowLeft,
+  ArrowRight,
+  ArrowUp,
+  ArrowUpLeft,
+  ArrowUpRight,
+  AudioLines,
   BookmarkPlus,
   CheckCircle2,
   ChevronLeft,
@@ -10,11 +18,13 @@ import {
   Flag,
   Focus,
   Globe,
+  HelpCircle,
   Moon,
   Navigation,
   OctagonAlert,
   Radar,
   Send,
+  Sparkles,
   Sun,
   Volume2,
   WifiOff,
@@ -28,6 +38,8 @@ import type {
   MapsGroundingResult,
   ModelRuntimeStatus,
   OfflineMapRegion,
+  PathDirection,
+  RouteCoordinate,
   SavedRoute,
   SpatialZone,
   VisionAnalysisResult,
@@ -78,6 +90,9 @@ interface SurroundingsPanelProps {
   // Offline map & Google Maps grounding props
   gpsLatitude: number | null;
   gpsLongitude: number | null;
+  compassHeading: number | null;
+  routesSubView: 'memory' | 'maps';
+  onChangeRoutesSubView: (view: 'memory' | 'maps') => void;
   downloadedRegions: OfflineMapRegion[];
   isDownloadingRegion: boolean;
   downloadProgress: { completed: number; total: number } | null;
@@ -91,6 +106,12 @@ interface SurroundingsPanelProps {
   }) => void;
   onDeleteRegion: (region: OfflineMapRegion) => void;
   onSelectRegionForOfflineUse: (region: OfflineMapRegion) => void;
+  onSaveMapRoute: (params: {
+    name: string;
+    destination: string;
+    coordinates: RouteCoordinate[];
+    totalMeters: number;
+  }) => void;
   onSearchMapsGrounding: (query: string, lat?: number, lng?: number) => void;
   onRequestCurrentGps: () => void;
   // 62-model hub & Web-Cache offline models
@@ -101,6 +122,34 @@ interface SurroundingsPanelProps {
   onCacheWebModel: (modelId: 'local-coco-ssd-lite' | 'local-coco-ssd-mobilenet') => void;
   onClearWebModelCache: () => void;
   onRefreshModelStatus: () => void;
+  // Side Instruction & Gemini Voice companion props
+  isGuidanceActive: boolean;
+  handsFreeVoice: boolean;
+  isListening: boolean;
+  isVoiceOrchestrating: boolean;
+  isAssistantSpeaking: boolean;
+  lastAiActionLabel: string | null;
+  onReplayAlert: () => void;
+  onExplainAllButtons: () => void;
+}
+
+function getSideDirectionMeta(dir: PathDirection) {
+  switch (dir) {
+    case 'straight':
+      return { label: 'Walk Straight', Icon: ArrowUp };
+    case 'slight_left':
+      return { label: 'Bear Slightly Left', Icon: ArrowUpLeft };
+    case 'slight_right':
+      return { label: 'Bear Slightly Right', Icon: ArrowUpRight };
+    case 'turn_left':
+      return { label: 'Turn Left', Icon: ArrowLeft };
+    case 'turn_right':
+      return { label: 'Turn Right', Icon: ArrowRight };
+    case 'stop':
+      return { label: 'Pause and Check', Icon: OctagonAlert };
+    default:
+      return { label: 'Walk Straight', Icon: ArrowUp };
+  }
 }
 
 const QUICK_VOICE_QUESTIONS = [
@@ -146,6 +195,9 @@ export function SurroundingsPanel({
   onDeleteMemory,
   gpsLatitude,
   gpsLongitude,
+  compassHeading,
+  routesSubView,
+  onChangeRoutesSubView,
   downloadedRegions,
   isDownloadingRegion,
   downloadProgress,
@@ -154,6 +206,7 @@ export function SurroundingsPanel({
   onDownloadRegion,
   onDeleteRegion,
   onSelectRegionForOfflineUse,
+  onSaveMapRoute,
   onSearchMapsGrounding,
   onRequestCurrentGps,
   modelStatus,
@@ -163,12 +216,32 @@ export function SurroundingsPanel({
   onCacheWebModel,
   onClearWebModelCache,
   onRefreshModelStatus,
+  isGuidanceActive,
+  handsFreeVoice,
+  isListening,
+  isVoiceOrchestrating,
+  isAssistantSpeaking,
+  lastAiActionLabel,
+  onReplayAlert,
+  onExplainAllButtons,
 }: SurroundingsPanelProps) {
   const [questionInput, setQuestionInput] = useState('');
   const [zoneFilter, setZoneFilter] = useState<'all' | SpatialZone>('all');
-  const [routesSubView, setRoutesSubView] = useState<'memory' | 'maps'>('memory');
   const [newRouteName, setNewRouteName] = useState('');
   const [newRouteNotes, setNewRouteNotes] = useState('');
+
+  const directionMeta = getSideDirectionMeta(analysis?.safestPathDirection ?? 'straight');
+  const DirectionIcon = directionMeta.Icon;
+  const leftObstacles = analysis?.obstacles.filter((o) => o.zone === 'left') ?? [];
+  const centerObstacles = analysis?.obstacles.filter((o) => o.zone === 'center') ?? [];
+  const rightObstacles = analysis?.obstacles.filter((o) => o.zone === 'right') ?? [];
+
+  const urgencyPanelClass =
+    analysis?.urgencyLevel === 'danger'
+      ? 'border-red-500/60 bg-red-50 text-red-950 dark:border-red-400/50 dark:bg-red-950/45 dark:text-red-50'
+      : analysis?.urgencyLevel === 'caution'
+        ? 'border-amber-500/60 bg-amber-50 text-amber-950 dark:border-amber-400/50 dark:bg-amber-950/40 dark:text-amber-50'
+        : 'border-emerald-500/45 bg-emerald-50/70 text-stone-950 dark:border-emerald-400/35 dark:bg-emerald-950/25 dark:text-stone-50';
 
   const activeRoute = savedRoutes.find((r) => r.id === activeRouteId) ?? null;
   const currentStep = activeRoute ? activeRoute.steps[activeStepIndex] : null;
@@ -206,9 +279,175 @@ export function SurroundingsPanel({
 
   return (
     <aside
-      aria-label="Jarvis Spatial Guidance, Location Memory, Offline Maps, and Models Panel"
-      className="flex flex-col rounded-2xl border border-stone-200 bg-white dark:border-white/10 dark:bg-[#11151B]"
+      aria-label="Live Side Instructions, AI Voice Companion, Location Memory, and Settings Panel"
+      className="flex flex-col rounded-2xl border border-stone-200 bg-white dark:border-white/10 dark:bg-[#11151B] overflow-hidden"
     >
+      {/* Dedicated Side Instruction Card (Moved cleanly out of Camera Viewport!) */}
+      <section
+        aria-label="Live Walking Instruction"
+        className="border-b border-stone-200 p-4 space-y-3 dark:border-white/10 bg-stone-50/70 dark:bg-[#0D1117]"
+      >
+        <div className={`rounded-xl border p-3.5 space-y-2.5 ${urgencyPanelClass}`}>
+          <div className="flex items-start justify-between gap-2.5">
+            <div className="min-w-0 space-y-1">
+              <div className="flex flex-wrap items-center gap-1.5 text-xs font-bold">
+                <DirectionIcon
+                  className={`h-4 w-4 shrink-0 ${
+                    analysis?.urgencyLevel === 'danger'
+                      ? 'text-red-600 dark:text-red-400'
+                      : analysis?.urgencyLevel === 'caution'
+                        ? 'text-amber-600 dark:text-amber-400'
+                        : 'text-emerald-600 dark:text-emerald-400'
+                  }`}
+                  aria-hidden="true"
+                />
+                <span className="font-display text-sm font-extrabold tracking-tight">
+                  {analysis
+                    ? directionMeta.label
+                    : isGuidanceActive
+                      ? 'Guidance Active'
+                      : 'Side Instruction Ready'}
+                </span>
+                <span aria-hidden="true" className="opacity-50">·</span>
+                <span className="inline-flex items-center gap-1 font-semibold opacity-90">
+                  {analysis?.urgencyLevel === 'danger' ? (
+                    <>
+                      <OctagonAlert className="h-3.5 w-3.5 text-red-600 dark:text-red-400" aria-hidden="true" />
+                      <span>Immediate Hazard</span>
+                    </>
+                  ) : analysis?.urgencyLevel === 'caution' ? (
+                    <>
+                      <AlertTriangle className="h-3.5 w-3.5 text-amber-600 dark:text-amber-400" aria-hidden="true" />
+                      <span>Caution</span>
+                    </>
+                  ) : (
+                    <>
+                      <CheckCircle2 className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" aria-hidden="true" />
+                      <span>Safe Path</span>
+                    </>
+                  )}
+                </span>
+              </div>
+
+              <p
+                role="alert"
+                aria-live="assertive"
+                className="font-display text-sm sm:text-base font-bold leading-snug"
+              >
+                {analysis
+                  ? analysis.urgentAlert
+                  : 'Speak naturally with Hands-Free AI Voice or tap Scan Path to hear your left, ahead, and right instructions here.'}
+              </p>
+
+              {analysis?.directionalTurnCue && (
+                <p className="text-xs font-medium opacity-90 leading-relaxed">
+                  {analysis.directionalTurnCue}
+                </p>
+              )}
+            </div>
+
+            <button
+              type="button"
+              data-instant-action="true"
+              onClick={onReplayAlert}
+              aria-label="Repeat spoken walking instruction"
+              className="inline-flex min-h-[44px] min-w-[44px] shrink-0 items-center justify-center rounded-xl border border-stone-300 bg-white text-stone-900 hover:bg-stone-100 dark:border-white/15 dark:bg-stone-900 dark:text-amber-400 dark:hover:bg-stone-800 transition-colors cursor-pointer"
+            >
+              <Volume2 className="h-5 w-5" aria-hidden="true" />
+            </button>
+          </div>
+
+          {/* Left / Ahead / Right Corridor Clearance Strip (Cleanly positioned in Side Panel) */}
+          <div
+            aria-label="Left, straight ahead, and right obstacle clearance"
+            className="grid grid-cols-3 gap-1.5 pt-1 text-center text-[11px] font-bold"
+          >
+            <div
+              className={`rounded-lg border px-2 py-1.5 ${
+                leftObstacles.length > 0
+                  ? 'border-amber-500/60 bg-amber-500/15 text-amber-950 dark:text-amber-200'
+                  : 'border-stone-300/80 bg-white/75 text-stone-700 dark:border-white/10 dark:bg-white/[0.04] dark:text-stone-300'
+              }`}
+            >
+              <span className="inline-flex max-w-full items-center justify-center gap-1">
+                <ArrowDownLeft className="h-3 w-3 shrink-0" aria-hidden="true" />
+                <span className="truncate">
+                  {leftObstacles.length > 0 ? leftObstacles[0].name : 'Left Clear'}
+                </span>
+              </span>
+            </div>
+
+            <div
+              className={`rounded-lg border px-2 py-1.5 ${
+                centerObstacles.length > 0
+                  ? 'border-red-500/65 bg-red-500/15 text-red-950 dark:text-red-200'
+                  : 'border-stone-300/80 bg-white/75 text-stone-700 dark:border-white/10 dark:bg-white/[0.04] dark:text-stone-300'
+              }`}
+            >
+              <span className="block truncate">
+                {centerObstacles.length > 0 ? centerObstacles[0].name : 'Ahead Clear'}
+              </span>
+            </div>
+
+            <div
+              className={`rounded-lg border px-2 py-1.5 ${
+                rightObstacles.length > 0
+                  ? 'border-amber-500/60 bg-amber-500/15 text-amber-950 dark:text-amber-200'
+                  : 'border-stone-300/80 bg-white/75 text-stone-700 dark:border-white/10 dark:bg-white/[0.04] dark:text-stone-300'
+              }`}
+            >
+              <span className="inline-flex max-w-full items-center justify-center gap-1">
+                <span className="truncate">
+                  {rightObstacles.length > 0 ? rightObstacles[0].name : 'Right Clear'}
+                </span>
+                <ArrowDownRight className="h-3 w-3 shrink-0" aria-hidden="true" />
+              </span>
+            </div>
+          </div>
+        </div>
+
+        {/* Live AI Voice Companion Strip & Quick Spoken Button Guide */}
+        <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+          <div className="flex min-w-0 items-center gap-2 text-stone-700 dark:text-stone-300">
+            {isVoiceOrchestrating ? (
+              <Sparkles className="h-4 w-4 shrink-0 animate-spin text-amber-500 dark:text-amber-400" aria-hidden="true" />
+            ) : (
+              <AudioLines
+                className={`h-4 w-4 shrink-0 ${
+                  handsFreeVoice || isListening
+                    ? 'text-emerald-600 dark:text-emerald-400 animate-pulse'
+                    : 'text-amber-500 dark:text-amber-400'
+                }`}
+                aria-hidden="true"
+              />
+            )}
+            <span className="truncate font-semibold">
+              {isVoiceOrchestrating
+                ? 'AI executing spoken request...'
+                : isAssistantSpeaking
+                  ? 'ClearWay Voice speaking...'
+                  : handsFreeVoice
+                    ? 'Hands-Free AI Voice listening'
+                    : isListening
+                      ? 'Listening for voice command...'
+                      : lastAiActionLabel
+                        ? `Last AI action: ${lastAiActionLabel}`
+                        : 'AI controls every button by voice'}
+            </span>
+          </div>
+
+          <button
+            type="button"
+            data-instant-action="true"
+            onClick={onExplainAllButtons}
+            className="inline-flex min-h-[34px] items-center gap-1 rounded-lg border border-stone-300 bg-white px-2.5 text-[11px] font-bold text-stone-800 hover:bg-stone-100 dark:border-white/15 dark:bg-white/[0.04] dark:text-stone-200 dark:hover:bg-white/10 shrink-0 cursor-pointer"
+          >
+            <HelpCircle className="h-3.5 w-3.5 text-amber-500 dark:text-amber-400" aria-hidden="true" />
+            <span>Speak Button Guide</span>
+          </button>
+        </div>
+      </section>
+
       {/* Segmented Control Tabs */}
       <div
         role="tablist"
@@ -299,7 +538,7 @@ export function SurroundingsPanel({
                 <button
                   type="button"
                   onClick={() => {
-                    setRoutesSubView('memory');
+                    onChangeRoutesSubView('memory');
                     onSelectSection('routes');
                   }}
                   className="inline-flex min-h-[42px] items-center justify-center rounded-xl border border-stone-300 px-3 text-xs font-bold text-stone-800 hover:bg-stone-100 dark:border-white/15 dark:text-stone-200 dark:hover:bg-white/10 whitespace-nowrap cursor-pointer"
@@ -743,12 +982,24 @@ export function SurroundingsPanel({
 
         {activeSection === 'routes' && (
           <>
-            {/* Clean 2-Way Sub-Switch: Location Memory vs Offline Maps & Saved Routes */}
+            {/* Clean 2-Way Sub-Switch: Close-Up Map & Routes vs Location Memory */}
             <div className="p-3">
               <div className="grid grid-cols-2 gap-1 rounded-xl bg-stone-100 p-1 dark:bg-white/[0.05]">
                 <button
                   type="button"
-                  onClick={() => setRoutesSubView('memory')}
+                  onClick={() => onChangeRoutesSubView('maps')}
+                  aria-pressed={routesSubView === 'maps'}
+                  className={`min-h-[40px] rounded-lg text-xs font-bold transition-colors cursor-pointer ${
+                    routesSubView === 'maps'
+                      ? 'bg-amber-400 text-stone-950'
+                      : 'text-stone-700 dark:text-stone-300'
+                  }`}
+                >
+                  Close-Up Map &amp; Routes
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onChangeRoutesSubView('memory')}
                   aria-pressed={routesSubView === 'memory'}
                   className={`min-h-[40px] rounded-lg text-xs font-bold transition-colors cursor-pointer ${
                     routesSubView === 'memory'
@@ -757,18 +1008,6 @@ export function SurroundingsPanel({
                   }`}
                 >
                   Location Memory ({memories.length})
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setRoutesSubView('maps')}
-                  aria-pressed={routesSubView === 'maps'}
-                  className={`min-h-[40px] rounded-lg text-xs font-bold transition-colors cursor-pointer ${
-                    routesSubView === 'maps'
-                      ? 'bg-amber-400 text-stone-950'
-                      : 'text-stone-700 dark:text-stone-300'
-                  }`}
-                >
-                  Offline Maps &amp; Routes
                 </button>
               </div>
             </div>
@@ -796,6 +1035,8 @@ export function SurroundingsPanel({
                   offlineMode={offlineMode}
                   gpsLatitude={gpsLatitude}
                   gpsLongitude={gpsLongitude}
+                  compassHeading={compassHeading}
+                  activeRoute={activeRoute}
                   downloadedRegions={downloadedRegions}
                   isDownloadingRegion={isDownloadingRegion}
                   downloadProgress={downloadProgress}
@@ -804,6 +1045,7 @@ export function SurroundingsPanel({
                   onDownloadRegion={onDownloadRegion}
                   onDeleteRegion={onDeleteRegion}
                   onSelectRegionForOfflineUse={onSelectRegionForOfflineUse}
+                  onSaveMapRoute={onSaveMapRoute}
                   onSearchMapsGrounding={onSearchMapsGrounding}
                   onSpeakText={onSpeakText}
                   onRequestCurrentGps={onRequestCurrentGps}

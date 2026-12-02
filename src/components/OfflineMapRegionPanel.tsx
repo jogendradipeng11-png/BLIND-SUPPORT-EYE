@@ -14,16 +14,21 @@ import {
 import type {
   MapsGroundingResult,
   OfflineMapRegion,
+  RouteCoordinate,
+  SavedRoute,
 } from '../types/navigation';
 import {
   PRESET_MAP_REGIONS,
   latLngToTile,
 } from '../lib/offlineMapStore';
+import { InteractiveStreetMap } from './InteractiveStreetMap';
 
 interface OfflineMapRegionPanelProps {
   offlineMode: boolean;
   gpsLatitude: number | null;
   gpsLongitude: number | null;
+  compassHeading: number | null;
+  activeRoute: SavedRoute | null;
   downloadedRegions: OfflineMapRegion[];
   isDownloadingRegion: boolean;
   downloadProgress: { completed: number; total: number } | null;
@@ -37,6 +42,12 @@ interface OfflineMapRegionPanelProps {
   }) => void;
   onDeleteRegion: (region: OfflineMapRegion) => void;
   onSelectRegionForOfflineUse: (region: OfflineMapRegion) => void;
+  onSaveMapRoute: (params: {
+    name: string;
+    destination: string;
+    coordinates: RouteCoordinate[];
+    totalMeters: number;
+  }) => void;
   onSearchMapsGrounding: (query: string, lat?: number, lng?: number) => void;
   onSpeakText: (text: string, urgent?: boolean) => void;
   onRequestCurrentGps: () => void;
@@ -46,6 +57,8 @@ export function OfflineMapRegionPanel({
   offlineMode,
   gpsLatitude,
   gpsLongitude,
+  compassHeading,
+  activeRoute,
   downloadedRegions,
   isDownloadingRegion,
   downloadProgress,
@@ -54,6 +67,7 @@ export function OfflineMapRegionPanel({
   onDownloadRegion,
   onDeleteRegion,
   onSelectRegionForOfflineUse,
+  onSaveMapRoute,
   onSearchMapsGrounding,
   onSpeakText,
   onRequestCurrentGps,
@@ -141,6 +155,24 @@ export function OfflineMapRegionPanel({
 
   return (
     <div className="divide-y divide-stone-200 dark:divide-white/10">
+      {/* High-Zoom Google-Maps-Style Close-Up Street Map & Route Saver */}
+      <InteractiveStreetMap
+        centerLat={targetLat}
+        centerLng={targetLng}
+        gpsLatitude={gpsLatitude}
+        gpsLongitude={gpsLongitude}
+        compassHeading={compassHeading}
+        activeRoute={activeRoute}
+        offlineMode={offlineMode}
+        onSaveMapRoute={onSaveMapRoute}
+        onRequestCurrentGps={onRequestCurrentGps}
+        onSpeakText={onSpeakText}
+        onCenterChanged={(lat, lng) => {
+          setTargetLat(Number(lat.toFixed(5)));
+          setTargetLng(Number(lng.toFixed(5)));
+        }}
+      />
+
       {/* Live Google Maps Grounding Place & Route Lookup */}
       <div className="p-5 space-y-3">
         <div className="flex items-center justify-between gap-2">

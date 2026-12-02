@@ -183,3 +183,99 @@ export async function removeOfflineMapRegionCache(region: OfflineMapRegion): Pro
     // Ignore cache cleanup errors
   }
 }
+
+/** Exact Web Mercator world pixel coordinates (256px tile size) for sub-pixel map markers & polylines */
+export function latLngToWorldPx(lat: number, lng: number, zoom: number): { x: number; y: number } {
+  const clampedLat = Math.max(-85.0511, Math.min(85.0511, lat));
+  const sinLat = Math.sin((clampedLat * Math.PI) / 180);
+  const scale = 256 * Math.pow(2, zoom);
+  const x = ((lng + 180) / 360) * scale;
+  const y = (0.5 - Math.log((1 + sinLat) / (1 - sinLat)) / (4 * Math.PI)) * scale;
+  return { x, y };
+}
+
+export function worldPxToLatLng(x: number, y: number, zoom: number): { lat: number; lng: number } {
+  const scale = 256 * Math.pow(2, zoom);
+  const lng = (x / scale) * 360 - 180;
+  const n = Math.PI - (2 * Math.PI * y) / scale;
+  const lat = (180 / Math.PI) * Math.atan(0.5 * (Math.exp(n) - Math.exp(-n)));
+  return { lat, lng };
+}
+
+export function haversineDistanceMeters(
+  a: { lat: number; lng: number },
+  b: { lat: number; lng: number }
+): number {
+  const R = 6371000;
+  const dLat = ((b.lat - a.lat) * Math.PI) / 180;
+  const dLng = ((b.lng - a.lng) * Math.PI) / 180;
+  const lat1 = (a.lat * Math.PI) / 180;
+  const lat2 = (b.lat * Math.PI) / 180;
+  const sinDLat = Math.sin(dLat / 2);
+  const sinDLng = Math.sin(dLng / 2);
+  const h = sinDLat * sinDLat + Math.cos(lat1) * Math.cos(lat2) * sinDLng * sinDLng;
+  return 2 * R * Math.atan2(Math.sqrt(h), Math.sqrt(1 - h));
+}
+
+export function calculateBearingDegrees(
+  from: { lat: number; lng: number },
+  to: { lat: number; lng: number }
+): number {
+  const lat1 = (from.lat * Math.PI) / 180;
+  const lat2 = (to.lat * Math.PI) / 180;
+  const dLng = ((to.lng - from.lng) * Math.PI) / 180;
+  const y = Math.sin(dLng) * Math.cos(lat2);
+  const x =
+    Math.cos(lat1) * Math.sin(lat2) -
+    Math.sin(lat1) * Math.cos(lat2) * Math.cos(dLng);
+  const deg = (Math.atan2(y, x) * 180) / Math.PI;
+  return Math.round((deg + 360) % 360);
+}
+
+export function cardinalFromBearing(deg: number): string {
+  const dirs = ['north', 'northeast', 'east', 'southeast', 'south', 'southwest', 'west', 'northwest'];
+  return dirs[Math.round((((deg % 360) + 360) % 360) / 45) % 8];
+}
+
+/** Cache close-up street tiles (zoom 16 & 17) along a saved route so it stays visible offline */
+export async function cacheRouteTilesOffline(
+  coords: Array<{ lat: number; lng: number }>
+): Promise<number> {
+  if (typeof window === 'undefined' || !('caches' in window) || coords.length === 0) return 0;
+  try {
+    const cache = await window.caches.open(OFFLINE_TILE_CACHE_NAME);
+    const urlSet = new Set<string>();
+    for (const pt of coords) {
+      for (const z of [16, 17]) {
+        const t = latLngToTile(pt.lat, pt.lng, z);
+        for (let dx = -1; dx <= 1; dx++) {
+          for (let dy = -1; dy <= 1; dy++) {
+            urlSet.add(`https://tile.openstreetmap.org/${z}/${t.x + dx}/${t.y + dy}.png`);
+          }
+        }
+      }
+    }
+    const urls = Array.from(urlSet).slice(0, 48);
+    let cached = 0;
+    await Promise.all(
+      urls.map(async (url) => {
+        try {
+          const hit = await cache.match(url);
+          if (hit) {
+            cached++;
+            return;
+          }
+          const resp = await fetch(new Request(url, { mode: 'no-cors' }));
+          await cache.put(url, resp);
+          cached++;
+        } catch {
+          // Ignore individual tile fetch failure
+        }
+      })
+    );
+    return cached;
+  } catch {
+    return 0;
+  }
+}
+

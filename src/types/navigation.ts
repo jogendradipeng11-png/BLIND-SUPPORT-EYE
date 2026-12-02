@@ -116,12 +116,20 @@ export interface HelpAssistResult {
   assistedAt: number;
 }
 
+export interface RouteCoordinate {
+  lat: number;
+  lng: number;
+  label?: string;
+}
+
 export interface RouteWaypoint {
   id: string;
   instruction: string;
   distanceMeters: number;
   targetBearing: number;
   landmarkCue: string;
+  lat?: number;
+  lng?: number;
 }
 
 export interface SavedRoute {
@@ -134,6 +142,7 @@ export interface SavedRoute {
   completedCount?: number;
   lastCompletedAt?: number;
   autoSaved?: boolean;
+  coordinates?: RouteCoordinate[];
   steps: RouteWaypoint[];
 }
 

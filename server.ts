@@ -699,6 +699,8 @@ const VOICE_ORCHESTRATE_SCHEMA = {
         'flip_camera',
         'open_tab',
         'cache_offline_model',
+        'open_map',
+        'toggle_safe_tap',
         'explain_buttons',
         'answer_camera',
         'none',
@@ -1276,6 +1278,8 @@ Available app actions you can trigger immediately:
 - start_camera: Start live rear/front camera feed
 - flip_camera: Switch between rear and front camera lens
 - open_tab: Open side panel tab (actionTarget = "guidance", "objects", "routes", or "audio")
+- open_map: Open the Close-Up Street Map & Route Saver view so the user or caregiver can see zoomed street view & save routes
+- toggle_safe_tap: Toggle Blind Safe-Tap (Tap 1x Hear, 2x Run) mode (actionTarget = "on", "off", or "toggle")
 - cache_offline_model: Download Web-Cache offline neural vision model
 - explain_buttons: Read out a friendly, fast spoken guide of every button and voice command
 - answer_camera: Directly answer the user's question about what is visible in the live camera frame right now (describe left, ahead, right and exact turn/step guidance in spokenResponse!)
