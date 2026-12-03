@@ -147,7 +147,7 @@ export interface SavedRoute {
   completedCount?: number;
   lastCompletedAt?: number;
   autoSaved?: boolean;
-  routeSource?: 'google-routes' | 'map-plot' | 'offline-preset';
+  routeSource?: 'valhalla-osm' | 'osrm-osm' | 'google-routes' | 'map-plot' | 'offline-preset';
   savedAt?: number;
   coordinates?: RouteCoordinate[];
   steps: RouteWaypoint[];
@@ -174,6 +174,7 @@ export interface CalibrationState {
   gpsLatitude: number | null;
   gpsLongitude: number | null;
   gpsAccuracyMeters: number | null;
+  liveStreetAddress?: string | null;
   lastCalibratedAt: number | null;
   calibrationCount: number;
   isCalibrating: boolean;

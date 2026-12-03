@@ -267,6 +267,14 @@ class ClearWayAudioEngine {
     this.speakWithBrowser(text, rate, langCode, priority === 'urgent', onStart, onEnd);
   }
 
+  public isSpeaking(): boolean {
+    if (this.activeHtmlAudio && !this.activeHtmlAudio.paused) return true;
+    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+      return window.speechSynthesis.speaking || window.speechSynthesis.pending;
+    }
+    return false;
+  }
+
   private speakWithBrowser(
     text: string,
     rate: number,
@@ -289,19 +297,61 @@ class ClearWayAudioEngine {
 
     const utterance = new SpeechSynthesisUtterance(text);
     utterance.lang = effectiveLang;
-    utterance.rate = Math.min(2.0, Math.max(0.75, rate));
-    utterance.pitch = 1.0;
+    utterance.rate = Math.min(1.85, Math.max(0.8, rate));
+    utterance.pitch = 0.99;
     utterance.volume = 1.0;
 
-    // Match the clearest available voice for the user's selected language
+    // Score voices to pick the warmest, most natural human/neural Jarvis voice available
     const voices = window.speechSynthesis.getVoices();
-    const preferred =
-      voices.find((v) => v.lang.toLowerCase() === effectiveLang.toLowerCase()) ||
-      voices.find((v) => v.lang.toLowerCase().startsWith(baseLang) && v.localService) ||
-      voices.find((v) => v.lang.toLowerCase().startsWith(baseLang)) ||
-      voices.find((v) => v.lang.startsWith('en'));
-    if (preferred) {
-      utterance.voice = preferred;
+    const scoreVoice = (v: SpeechSynthesisVoice): number => {
+      const vLang = v.lang.toLowerCase();
+      const vName = v.name.toLowerCase();
+      let score = 0;
+
+      if (vLang === effectiveLang.toLowerCase()) score += 50;
+      else if (vLang.startsWith(baseLang)) score += 35;
+      else if (vLang.startsWith('en')) score += 5;
+      else return -100;
+
+      // Prefer natural/neural/enhanced human voices over robotic voices
+      if (
+        vName.includes('natural') ||
+        vName.includes('neural') ||
+        vName.includes('enhanced') ||
+        vName.includes('premium')
+      ) {
+        score += 40;
+      }
+      if (
+        vName.includes('google us english') ||
+        vName.includes('google uk english') ||
+        vName.includes('microsoft guy') ||
+        vName.includes('microsoft ryan') ||
+        vName.includes('microsoft aria') ||
+        vName.includes('microsoft jenny') ||
+        vName.includes('daniel') ||
+        vName.includes('samantha') ||
+        vName.includes('alex') ||
+        vName.includes('karen') ||
+        vName.includes('rishi') ||
+        vName.includes('lekha')
+      ) {
+        score += 30;
+      }
+      if (vName.includes('google')) score += 15;
+      if (v.localService) score += 8;
+      if (vName.includes('espeak') || vName.includes('compact')) score -= 25;
+
+      return score;
+    };
+
+    const ranked = [...voices]
+      .map((v) => ({ v, score: scoreVoice(v) }))
+      .filter((x) => x.score > 0)
+      .sort((a, b) => b.score - a.score);
+
+    if (ranked[0]?.v) {
+      utterance.voice = ranked[0].v;
     }
 
     utterance.onstart = () => onStart?.();

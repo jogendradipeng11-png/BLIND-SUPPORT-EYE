@@ -52,6 +52,7 @@ import { StepStreetViewCard } from './StepStreetViewCard';
 import type { SaveMapRoutePayload } from './InteractiveStreetMap';
 import { SUPPORTED_LANGUAGES } from '../lib/languages';
 import type { WebCachedModelStatus } from '../lib/localWebCacheModels';
+import type { CachedLocalLlmRecord } from '../lib/localBrowserLlm';
 
 interface SurroundingsPanelProps {
   activeSection: WorkspaceSection;
@@ -91,6 +92,7 @@ interface SurroundingsPanelProps {
   // Offline map & Google Maps grounding props
   gpsLatitude: number | null;
   gpsLongitude: number | null;
+  liveStreetAddress?: string | null;
   compassHeading: number | null;
   routesSubView: 'memory' | 'maps';
   onChangeRoutesSubView: (view: 'memory' | 'maps') => void;
@@ -110,7 +112,7 @@ interface SurroundingsPanelProps {
   onSaveMapRoute: (params: SaveMapRoutePayload) => void;
   onSearchMapsGrounding: (query: string, lat?: number, lng?: number) => void;
   onRequestCurrentGps: () => void;
-  // 62-model hub & Web-Cache offline models
+  // 62-model hub & Web-Cache offline models + Browser-Cached Local LLMs
   modelStatus: ModelRuntimeStatus | null;
   webCachedModels: WebCachedModelStatus[];
   cachingModelId: string | null;
@@ -118,6 +120,12 @@ interface SurroundingsPanelProps {
   onCacheWebModel: (modelId: 'local-coco-ssd-lite' | 'local-coco-ssd-mobilenet') => void;
   onClearWebModelCache: () => void;
   onRefreshModelStatus: () => void;
+  cachedLocalLlms: CachedLocalLlmRecord[];
+  activeLocalLlmId: string | null;
+  downloadingLlmId: string | null;
+  llmDownloadProgress: { percent: number; text: string } | null;
+  onDownloadLocalLlm: (llmId: string) => void;
+  onClearLocalLlmCache: () => void;
   // Side Instruction & Gemini Voice companion props
   isGuidanceActive: boolean;
   handsFreeVoice: boolean;
@@ -191,6 +199,7 @@ export function SurroundingsPanel({
   onDeleteMemory,
   gpsLatitude,
   gpsLongitude,
+  liveStreetAddress,
   compassHeading,
   routesSubView,
   onChangeRoutesSubView,
@@ -212,6 +221,12 @@ export function SurroundingsPanel({
   onCacheWebModel,
   onClearWebModelCache,
   onRefreshModelStatus,
+  cachedLocalLlms,
+  activeLocalLlmId,
+  downloadingLlmId,
+  llmDownloadProgress,
+  onDownloadLocalLlm,
+  onClearLocalLlmCache,
   isGuidanceActive,
   handsFreeVoice,
   isListening,
@@ -1068,6 +1083,7 @@ export function SurroundingsPanel({
                   languageCode={audioSettings.languageCode}
                   gpsLatitude={gpsLatitude}
                   gpsLongitude={gpsLongitude}
+                  liveStreetAddress={liveStreetAddress}
                   compassHeading={compassHeading}
                   activeRoute={activeRoute}
                   downloadedRegions={downloadedRegions}
@@ -1218,7 +1234,7 @@ export function SurroundingsPanel({
                 </p>
               </div>
 
-              {/* 62-Model Multi-Provider Hub + Web-Cache Offline Models + Auto Quota Failover */}
+              {/* 62-Model Multi-Provider Hub + Browser-Cached Local LLMs (Small/Medium/Large) + Offline Vision */}
               <ModelHubPanel
                 audioSettings={audioSettings}
                 onUpdateAudioSettings={onUpdateAudioSettings}
@@ -1229,6 +1245,12 @@ export function SurroundingsPanel({
                 onCacheWebModel={onCacheWebModel}
                 onClearWebModelCache={onClearWebModelCache}
                 onRefreshModelStatus={onRefreshModelStatus}
+                cachedLocalLlms={cachedLocalLlms}
+                activeLocalLlmId={activeLocalLlmId}
+                downloadingLlmId={downloadingLlmId}
+                llmDownloadProgress={llmDownloadProgress}
+                onDownloadLocalLlm={onDownloadLocalLlm}
+                onClearLocalLlmCache={onClearLocalLlmCache}
               />
             </div>
 

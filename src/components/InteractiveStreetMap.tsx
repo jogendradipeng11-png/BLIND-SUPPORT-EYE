@@ -29,7 +29,6 @@ import {
   latLngToWorldPx,
   worldPxToLatLng,
 } from '../lib/offlineMapStore';
-import { RealGoogleStreetMapView } from './RealGoogleStreetMapView';
 import { StepStreetViewCard } from './StepStreetViewCard';
 
 export interface SaveMapRoutePayload {
@@ -40,7 +39,7 @@ export interface SaveMapRoutePayload {
   totalMeters: number;
   estimatedMinutes?: number;
   steps?: RouteWaypoint[];
-  routeSource?: 'google-routes' | 'map-plot';
+  routeSource?: 'valhalla-osm' | 'osrm-osm' | 'google-routes' | 'map-plot';
 }
 
 interface InteractiveStreetMapProps {
@@ -48,6 +47,7 @@ interface InteractiveStreetMapProps {
   centerLng: number;
   gpsLatitude: number | null;
   gpsLongitude: number | null;
+  liveStreetAddress?: string | null;
   compassHeading: number | null;
   activeRoute: SavedRoute | null;
   offlineMode: boolean;
@@ -58,25 +58,37 @@ interface InteractiveStreetMapProps {
   onCenterChanged?: (lat: number, lng: number) => void;
 }
 
-interface ComputedGoogleRouteState {
+interface ComputedFreeRouteState {
   originLabel: string;
   destinationLabel: string;
   totalDistanceMeters: number;
   estimatedMinutes: number;
   polylineCoordinates: RouteCoordinate[];
   steps: RouteWaypoint[];
+  source: 'valhalla-osm' | 'osrm-osm';
+}
+
+interface PhotonSuggestion {
+  label: string;
+  name: string;
+  city?: string;
+  country?: string;
+  lat: number;
+  lng: number;
 }
 
 const TILE_SIZE = 256;
 const MIN_ZOOM = 14;
-const MAX_ZOOM = 20;
-const CLIENT_GOOGLE_MAPS_KEY = (import.meta.env.VITE_GOOGLE_MAPS_API_KEY || '').trim();
+const MAX_ZOOM = 19;
+
+type FreeTileLayerStyle = 'osm' | 'cartodb' | 'satellite';
 
 export function InteractiveStreetMap({
   centerLat,
   centerLng,
   gpsLatitude,
   gpsLongitude,
+  liveStreetAddress,
   compassHeading,
   activeRoute,
   offlineMode,
@@ -90,7 +102,7 @@ export function InteractiveStreetMap({
   const [viewportSize, setViewportSize] = useState({ width: 420, height: 320 });
   const [mapCenter, setMapCenter] = useState({ lat: centerLat, lng: centerLng });
   const [zoom, setZoom] = useState<number>(17);
-  const [layerStyle, setLayerStyle] = useState<'street' | 'satellite' | 'hybrid'>('street');
+  const [layerStyle, setLayerStyle] = useState<FreeTileLayerStyle>('osm');
   const [plotMode, setPlotMode] = useState<boolean>(true);
   const [isRecordingTrail, setIsRecordingTrail] = useState<boolean>(false);
   const [draftPoints, setDraftPoints] = useState<RouteCoordinate[]>([]);
@@ -98,16 +110,21 @@ export function InteractiveStreetMap({
   const [failedTiles, setFailedTiles] = useState<Record<string, boolean>>({});
   const [isCachingRouteTiles, setIsCachingRouteTiles] = useState<boolean>(false);
 
-  // Real Google Maps Platform state (Routes API v2 + Street View Static API)
-  const [serverGoogleMapsEnabled, setServerGoogleMapsEnabled] = useState<boolean>(
-    Boolean(CLIENT_GOOGLE_MAPS_KEY)
-  );
+  // 100% Free Unlimited Stack state: Photon Autocomplete + Nominatim Geocoding + Valhalla Routing
   const [originInput, setOriginInput] = useState<string>('');
+  const [selectedOriginCoord, setSelectedOriginCoord] = useState<{ lat: number; lng: number } | null>(null);
+  const [originSuggestions, setOriginSuggestions] = useState<PhotonSuggestion[]>([]);
+  const [showOriginDropdown, setShowOriginDropdown] = useState<boolean>(false);
+
   const [destinationInput, setDestinationInput] = useState<string>('');
-  const [isComputingGoogleRoute, setIsComputingGoogleRoute] = useState<boolean>(false);
-  const [googleRouteError, setGoogleRouteError] = useState<string | null>(null);
-  const [computedGoogleRoute, setComputedGoogleRoute] =
-    useState<ComputedGoogleRouteState | null>(null);
+  const [selectedDestCoord, setSelectedDestCoord] = useState<{ lat: number; lng: number } | null>(null);
+  const [destSuggestions, setDestSuggestions] = useState<PhotonSuggestion[]>([]);
+  const [showDestDropdown, setShowDestDropdown] = useState<boolean>(false);
+
+  const [isComputingRoute, setIsComputingRoute] = useState<boolean>(false);
+  const [isLocatingStreet, setIsLocatingStreet] = useState<boolean>(false);
+  const [routeError, setRouteError] = useState<string | null>(null);
+  const [computedRoute, setComputedRoute] = useState<ComputedFreeRouteState | null>(null);
   const [previewStepIndex, setPreviewStepIndex] = useState<number>(0);
 
   const dragStateRef = useRef<{
@@ -126,28 +143,6 @@ export function InteractiveStreetMap({
     startWorldY: 0,
   });
 
-  // Check server-side Google Maps Platform proxy configuration on mount
-  useEffect(() => {
-    let cancelled = false;
-    fetch('/api/maps/config')
-      .then((res) => res.json())
-      .then((data: { googleMapsEnabled?: boolean }) => {
-        if (!cancelled && typeof data.googleMapsEnabled === 'boolean') {
-          setServerGoogleMapsEnabled(data.googleMapsEnabled);
-        }
-      })
-      .catch(() => {
-        // fallback cleanly
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, []);
-
-  // Use real Google Maps JS SDK when client key is present and online
-  const useRealGoogleMap = Boolean(CLIENT_GOOGLE_MAPS_KEY) && !offlineMode;
-  const canCallGoogleRoutes = serverGoogleMapsEnabled && !offlineMode;
-
   // Sync external region center changes cleanly
   useEffect(() => {
     setMapCenter({ lat: centerLat, lng: centerLng });
@@ -155,11 +150,7 @@ export function InteractiveStreetMap({
 
   // Center on active saved route when user picks a saved route with map coordinates
   useEffect(() => {
-    if (
-      activeRoute &&
-      draftPoints.length === 0 &&
-      !computedGoogleRoute
-    ) {
+    if (activeRoute && draftPoints.length === 0 && !computedRoute) {
       setPreviewStepIndex(0);
       if (activeRoute.coordinates && activeRoute.coordinates.length > 0) {
         const first = activeRoute.coordinates[0];
@@ -175,7 +166,57 @@ export function InteractiveStreetMap({
     }
   }, [activeRoute?.id]);
 
-  // Track exact container pixel dimensions for fallback tile projection
+  // Debounced Photon Autocomplete for Origin
+  useEffect(() => {
+    const q = originInput.trim();
+    if (offlineMode || q.length < 2 || !showOriginDropdown) {
+      setOriginSuggestions([]);
+      return;
+    }
+    const timer = window.setTimeout(async () => {
+      try {
+        const bias =
+          gpsLatitude !== null && gpsLongitude !== null
+            ? `&lat=${gpsLatitude}&lng=${gpsLongitude}`
+            : `&lat=${mapCenter.lat}&lng=${mapCenter.lng}`;
+        const res = await fetch(`/api/maps/autocomplete?q=${encodeURIComponent(q)}${bias}`);
+        if (res.ok) {
+          const data = (await res.json()) as { suggestions?: PhotonSuggestion[] };
+          setOriginSuggestions(Array.isArray(data.suggestions) ? data.suggestions : []);
+        }
+      } catch {
+        setOriginSuggestions([]);
+      }
+    }, 220);
+    return () => window.clearTimeout(timer);
+  }, [gpsLatitude, gpsLongitude, mapCenter.lat, mapCenter.lng, offlineMode, originInput, showOriginDropdown]);
+
+  // Debounced Photon Autocomplete for Destination
+  useEffect(() => {
+    const q = destinationInput.trim();
+    if (offlineMode || q.length < 2 || !showDestDropdown) {
+      setDestSuggestions([]);
+      return;
+    }
+    const timer = window.setTimeout(async () => {
+      try {
+        const bias =
+          gpsLatitude !== null && gpsLongitude !== null
+            ? `&lat=${gpsLatitude}&lng=${gpsLongitude}`
+            : `&lat=${mapCenter.lat}&lng=${mapCenter.lng}`;
+        const res = await fetch(`/api/maps/autocomplete?q=${encodeURIComponent(q)}${bias}`);
+        if (res.ok) {
+          const data = (await res.json()) as { suggestions?: PhotonSuggestion[] };
+          setDestSuggestions(Array.isArray(data.suggestions) ? data.suggestions : []);
+        }
+      } catch {
+        setDestSuggestions([]);
+      }
+    }, 220);
+    return () => window.clearTimeout(timer);
+  }, [destinationInput, gpsLatitude, gpsLongitude, mapCenter.lat, mapCenter.lng, offlineMode, showDestDropdown]);
+
+  // Track exact container pixel dimensions for crisp tile & SVG polyline projection
   useEffect(() => {
     const el = containerRef.current;
     if (!el || typeof ResizeObserver === 'undefined') return;
@@ -211,22 +252,21 @@ export function InteractiveStreetMap({
   }, [gpsLatitude, gpsLongitude, isRecordingTrail]);
 
   const centerWorld = useMemo(
-    () => latLngToWorldPx(mapCenter.lat, mapCenter.lng, Math.min(zoom, 19)),
+    () => latLngToWorldPx(mapCenter.lat, mapCenter.lng, Math.min(zoom, MAX_ZOOM)),
     [mapCenter.lat, mapCenter.lng, zoom]
   );
 
   const projectToScreen = (lat: number, lng: number) => {
-    const pt = latLngToWorldPx(lat, lng, Math.min(zoom, 19));
+    const pt = latLngToWorldPx(lat, lng, Math.min(zoom, MAX_ZOOM));
     return {
       x: pt.x - centerWorld.x + viewportSize.width / 2,
       y: pt.y - centerWorld.y + viewportSize.height / 2,
     };
   };
 
-  // Fallback raster tiles ONLY used when Google Maps JS key is not configured or Offline Mode is on
+  // 100% Free Unlimited Open Map Tiles: OSM Standard, CartoDB Voyager, and Esri Close-Up Satellite
   const visibleTiles = useMemo(() => {
-    if (useRealGoogleMap) return [];
-    const tileZoom = Math.min(zoom, 19);
+    const tileZoom = Math.min(zoom, MAX_ZOOM);
     const topLeftWorldX = centerWorld.x - viewportSize.width / 2;
     const topLeftWorldY = centerWorld.y - viewportSize.height / 2;
     const minTileX = Math.floor(topLeftWorldX / TILE_SIZE) - 1;
@@ -242,10 +282,15 @@ export function InteractiveStreetMap({
         const wrappedX = ((tx % maxIndex) + maxIndex) % maxIndex;
         const left = tx * TILE_SIZE - topLeftWorldX;
         const top = ty * TILE_SIZE - topLeftWorldY;
-        const url =
-          layerStyle === 'satellite' || layerStyle === 'hybrid'
-            ? `https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/${tileZoom}/${ty}/${wrappedX}`
-            : `https://tile.openstreetmap.org/${tileZoom}/${wrappedX}/${ty}.png`;
+        const sub = ['a', 'b', 'c'][(wrappedX + ty) % 3];
+        let url: string;
+        if (layerStyle === 'satellite') {
+          url = `https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/${tileZoom}/${ty}/${wrappedX}`;
+        } else if (layerStyle === 'cartodb') {
+          url = `https://${sub}.basemaps.cartocdn.com/rastertiles/voyager/${tileZoom}/${wrappedX}/${ty}.png`;
+        } else {
+          url = `https://tile.openstreetmap.org/${tileZoom}/${wrappedX}/${ty}.png`;
+        }
         tiles.push({
           key: `${layerStyle}-${tileZoom}-${wrappedX}-${ty}`,
           url,
@@ -255,22 +300,11 @@ export function InteractiveStreetMap({
       }
     }
     return tiles;
-  }, [
-    centerWorld.x,
-    centerWorld.y,
-    layerStyle,
-    useRealGoogleMap,
-    viewportSize.height,
-    viewportSize.width,
-    zoom,
-  ]);
+  }, [centerWorld.x, centerWorld.y, layerStyle, viewportSize.height, viewportSize.width, zoom]);
 
-  // Determine active steps & polyline to preview:
-  // Priority 1: Newly computed exact Google walking route
-  // Priority 2: User-plotted / GPS-recorded draft waypoints
-  // Priority 3: Currently selected Saved Route (including previously saved Google routes!)
+  // Active steps & exact footpath polyline (Valhalla -> Draft Pins -> Saved Route)
   const displayedRouteSteps: RouteWaypoint[] = useMemo(() => {
-    if (computedGoogleRoute) return computedGoogleRoute.steps;
+    if (computedRoute) return computedRoute.steps;
     if (draftPoints.length >= 2) {
       return draftPoints.slice(0, -1).map((from, i) => {
         const to = draftPoints[i + 1];
@@ -293,28 +327,21 @@ export function InteractiveStreetMap({
       });
     }
     return activeRoute?.steps ?? [];
-  }, [activeRoute?.steps, computedGoogleRoute, draftPoints]);
+  }, [activeRoute?.steps, computedRoute, draftPoints]);
 
-  // Compliance: only render Google Routes polylines on the real Google Map (never overlaid onto OSM tiles)
   const displayedPolylineCoords: RouteCoordinate[] = useMemo(() => {
-    if (computedGoogleRoute) {
-      return useRealGoogleMap ? computedGoogleRoute.polylineCoordinates : [];
-    }
+    if (computedRoute) return computedRoute.polylineCoordinates;
     if (draftPoints.length > 0) return draftPoints;
-    if (activeRoute?.routeSource === 'google-routes' && !useRealGoogleMap) {
-      // ToS compliance: don't draw Google Routes polylines on non-Google raster tiles
-      return [];
-    }
     return activeRoute?.coordinates ?? [];
-  }, [activeRoute, computedGoogleRoute, draftPoints, useRealGoogleMap]);
+  }, [activeRoute, computedRoute, draftPoints]);
 
   const isShowingSavedRoute =
-    !computedGoogleRoute &&
+    !computedRoute &&
     draftPoints.length === 0 &&
     Boolean(activeRoute && activeRoute.steps.length > 0);
 
   const totalRouteMeters = useMemo(() => {
-    if (computedGoogleRoute) return computedGoogleRoute.totalDistanceMeters;
+    if (computedRoute) return computedRoute.totalDistanceMeters;
     if (draftPoints.length >= 2) {
       let total = 0;
       for (let i = 1; i < draftPoints.length; i++) {
@@ -326,7 +353,7 @@ export function InteractiveStreetMap({
       return activeRoute.steps.reduce((acc, s) => acc + s.distanceMeters, 0);
     }
     return 0;
-  }, [activeRoute, computedGoogleRoute, draftPoints]);
+  }, [activeRoute, computedRoute, draftPoints]);
 
   const safeStepIndex =
     displayedRouteSteps.length > 0
@@ -335,8 +362,8 @@ export function InteractiveStreetMap({
   const activePreviewStep = displayedRouteSteps[safeStepIndex] ?? null;
 
   const addDraftWaypoint = (lat: number, lng: number) => {
-    setComputedGoogleRoute(null);
-    setGoogleRouteError(null);
+    setComputedRoute(null);
+    setRouteError(null);
     const nextPt: RouteCoordinate = {
       lat: Number(lat.toFixed(6)),
       lng: Number(lng.toFixed(6)),
@@ -348,7 +375,7 @@ export function InteractiveStreetMap({
 
     if (updated.length === 1) {
       onSpeakText(
-        'Start pin placed on the close-up map. Tap your destination or another stop along your path.',
+        'Start pin placed on the close-up street map. Tap your destination or another stop along your path.',
         true
       );
     } else {
@@ -356,18 +383,16 @@ export function InteractiveStreetMap({
       const segMeters = Math.round(haversineDistanceMeters(prevPt, nextPt));
       const bearing = calculateBearingDegrees(prevPt, nextPt);
       onSpeakText(
-        `Waypoint ${updated.length} added, ${segMeters} meters ${cardinalFromBearing(bearing)}. ${
-          canCallGoogleRoutes
-            ? 'Tap Snap Exact Google Route for sidewalk directions and Street View photos, or Save Route On Map.'
-            : 'Tap Save Route On Map when finished.'
-        }`,
+        `Waypoint ${updated.length} added, ${segMeters} meters ${cardinalFromBearing(
+          bearing
+        )}. Tap Snap Pins via Valhalla for exact sidewalk directions, or Save Route On Map.`,
         true
       );
     }
   };
 
-  // Call server-side Google Maps Platform Routes API v2 proxy
-  const requestExactGoogleRoute = async (params: {
+  // Call 100% Free Unlimited Valhalla Pedestrian Router (with OSRM Foot automatic failover)
+  const requestFreeWalkingRoute = async (params: {
     origin: string | { lat: number; lng: number };
     destination: string | { lat: number; lng: number };
     intermediates?: Array<{ lat: number; lng: number }>;
@@ -376,14 +401,17 @@ export function InteractiveStreetMap({
   }) => {
     if (offlineMode) {
       const msg =
-        'Offline Mode is active. Switch Online to compute fresh Google Maps walking routes and Street View photos.';
-      setGoogleRouteError(msg);
+        'Offline Mode is active. Switch Online to compute fresh free Valhalla walking routes, or select one of your saved routes below.';
+      setRouteError(msg);
       onSpeakText(msg, true);
       return;
     }
 
-    setIsComputingGoogleRoute(true);
-    setGoogleRouteError(null);
+    setIsComputingRoute(true);
+    setRouteError(null);
+    setShowOriginDropdown(false);
+    setShowDestDropdown(false);
+
     try {
       const resp = await fetch('/api/maps/route', {
         method: 'POST',
@@ -397,9 +425,8 @@ export function InteractiveStreetMap({
       });
       const data = await resp.json();
       if (!resp.ok) {
-        const msg =
-          data?.error || 'Could not calculate the exact Google Maps walking route.';
-        setGoogleRouteError(msg);
+        const msg = data?.error || 'Could not calculate the free walking route.';
+        setRouteError(msg);
         onSpeakText(msg, true);
         return;
       }
@@ -408,16 +435,19 @@ export function InteractiveStreetMap({
       const poly: RouteCoordinate[] = Array.isArray(data.polylineCoordinates)
         ? data.polylineCoordinates
         : [];
+      const source: 'valhalla-osm' | 'osrm-osm' =
+        data.source === 'osrm-osm' ? 'osrm-osm' : 'valhalla-osm';
 
-      const computed: ComputedGoogleRouteState = {
+      const computed: ComputedFreeRouteState = {
         originLabel: params.originLabel,
         destinationLabel: params.destinationLabel,
         totalDistanceMeters: Number(data.totalDistanceMeters || 0),
         estimatedMinutes: Number(data.estimatedMinutes || 1),
         polylineCoordinates: poly,
         steps,
+        source,
       };
-      setComputedGoogleRoute(computed);
+      setComputedRoute(computed);
       setDraftPoints([]);
       setPreviewStepIndex(0);
       if (!routeTitle.trim()) {
@@ -425,31 +455,37 @@ export function InteractiveStreetMap({
       }
       if (data.originCoords?.lat && data.originCoords?.lng) {
         setMapCenter({ lat: data.originCoords.lat, lng: data.originCoords.lng });
+        setZoom(17);
         onCenterChanged?.(data.originCoords.lat, data.originCoords.lng);
       }
+
       const distText =
         computed.totalDistanceMeters >= 1000
           ? `${(computed.totalDistanceMeters / 1000).toFixed(2)} kilometers`
           : `${computed.totalDistanceMeters} meters`;
       const firstStep = steps[0]?.instruction || '';
       onSpeakText(
-        `Exact Google walking route ready: ${distText}, about ${computed.estimatedMinutes} minutes, ${steps.length} steps with real Street View images. Step 1: ${firstStep}`,
+        `Free walking route ready via ${
+          source === 'valhalla-osm' ? 'Valhalla' : 'OpenStreetMap'
+        }: ${distText}, about ${computed.estimatedMinutes} minutes, ${
+          steps.length
+        } steps with street views. Step 1: ${firstStep}`,
         true
       );
     } catch {
-      const msg = 'Unable to reach the Google Maps route service right now.';
-      setGoogleRouteError(msg);
+      const msg = 'Unable to reach the free walking router right now. Please try again.';
+      setRouteError(msg);
       onSpeakText(msg, true);
     } finally {
-      setIsComputingGoogleRoute(false);
+      setIsComputingRoute(false);
     }
   };
 
   const handleComputeFromAddresses = async (e: React.FormEvent) => {
     e.preventDefault();
-    const dest = destinationInput.trim();
-    if (!dest) {
-      onSpeakText('Enter a destination place or address to calculate an exact Google walking route.', true);
+    const destText = destinationInput.trim();
+    if (!destText && !selectedDestCoord) {
+      onSpeakText('Enter or pick a destination place to calculate a free walking route.', true);
       return;
     }
 
@@ -457,12 +493,15 @@ export function InteractiveStreetMap({
     let originPayload: string | { lat: number; lng: number };
     let originLabel: string;
 
-    if (originText) {
+    if (selectedOriginCoord && originText) {
+      originPayload = selectedOriginCoord;
+      originLabel = originText;
+    } else if (originText) {
       originPayload = originText;
       originLabel = originText;
     } else if (gpsLatitude !== null && gpsLongitude !== null) {
       originPayload = { lat: gpsLatitude, lng: gpsLongitude };
-      originLabel = 'Current GPS';
+      originLabel = liveStreetAddress || 'My Live GPS';
     } else if (draftPoints.length > 0) {
       originPayload = { lat: draftPoints[0].lat, lng: draftPoints[0].lng };
       originLabel = 'Start Pin';
@@ -471,20 +510,21 @@ export function InteractiveStreetMap({
       originLabel = 'Map Center';
     }
 
-    await requestExactGoogleRoute({
+    const destPayload = selectedDestCoord ?? destText;
+    await requestFreeWalkingRoute({
       origin: originPayload,
-      destination: dest,
+      destination: destPayload,
       originLabel,
-      destinationLabel: dest,
+      destinationLabel: destText || 'Destination',
     });
   };
 
-  const handleSnapPlottedPinsToGoogleRoute = async () => {
+  const handleSnapPlottedPinsToValhalla = async () => {
     if (draftPoints.length < 2) return;
     const first = draftPoints[0];
     const last = draftPoints[draftPoints.length - 1];
     const intermediates = draftPoints.slice(1, -1).map((p) => ({ lat: p.lat, lng: p.lng }));
-    await requestExactGoogleRoute({
+    await requestFreeWalkingRoute({
       origin: { lat: first.lat, lng: first.lng },
       destination: { lat: last.lat, lng: last.lng },
       intermediates,
@@ -515,11 +555,14 @@ export function InteractiveStreetMap({
             : null;
 
     if (!originCoord && !activeRoute.originLabel) {
-      onSpeakText('This saved route does not have map coordinates yet. Enter origin and destination above.', true);
+      onSpeakText(
+        'This saved route has audio steps only. Enter origin and destination above for a fresh Valhalla footpath route.',
+        true
+      );
       return;
     }
 
-    await requestExactGoogleRoute({
+    await requestFreeWalkingRoute({
       origin: originCoord ?? activeRoute.originLabel!,
       destination: destCoord ?? activeRoute.destination,
       originLabel: activeRoute.originLabel || 'Start',
@@ -527,9 +570,41 @@ export function InteractiveStreetMap({
     });
   };
 
-  // Fallback raster map pointer handlers
+  // Nominatim Reverse-Geocode "Locate My Street" button
+  const handleReverseGeocodeCurrentSpot = async () => {
+    onRequestCurrentGps();
+    const lat = gpsLatitude ?? mapCenter.lat;
+    const lng = gpsLongitude ?? mapCenter.lng;
+    if (offlineMode) {
+      onSpeakText(
+        liveStreetAddress
+          ? `Offline cached street location: ${liveStreetAddress}.`
+          : `Offline GPS coordinates: ${lat.toFixed(5)}, ${lng.toFixed(5)}.`,
+        true
+      );
+      return;
+    }
+    setIsLocatingStreet(true);
+    try {
+      const res = await fetch(`/api/maps/geocode?lat=${lat}&lng=${lng}`);
+      if (res.ok) {
+        const data = (await res.json()) as { displayName?: string; road?: string };
+        const street = data.displayName || data.road || `${lat.toFixed(5)}, ${lng.toFixed(5)}`;
+        setOriginInput(street);
+        setSelectedOriginCoord({ lat, lng });
+        setMapCenter({ lat, lng });
+        setZoom(18);
+        onSpeakText(`You are at ${street}. I filled it as your starting street.`, true);
+      }
+    } catch {
+      onSpeakText(`Live GPS position is ${lat.toFixed(5)}, ${lng.toFixed(5)}.`, true);
+    } finally {
+      setIsLocatingStreet(false);
+    }
+  };
+
+  // Interactive pointer drag & tap-to-plot handlers
   const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (useRealGoogleMap) return;
     if ((e.target as HTMLElement).closest('button, a, input')) return;
     e.currentTarget.setPointerCapture(e.pointerId);
     dragStateRef.current = {
@@ -543,7 +618,7 @@ export function InteractiveStreetMap({
   };
 
   const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (useRealGoogleMap || !dragStateRef.current.dragging) return;
+    if (!dragStateRef.current.dragging) return;
     const dx = e.clientX - dragStateRef.current.startClientX;
     const dy = e.clientY - dragStateRef.current.startClientY;
     if (Math.hypot(dx, dy) > 6) {
@@ -552,13 +627,13 @@ export function InteractiveStreetMap({
     const nextLatLng = worldPxToLatLng(
       dragStateRef.current.startWorldX - dx,
       dragStateRef.current.startWorldY - dy,
-      Math.min(zoom, 19)
+      Math.min(zoom, MAX_ZOOM)
     );
     setMapCenter(nextLatLng);
   };
 
   const handlePointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (useRealGoogleMap || !dragStateRef.current.dragging) return;
+    if (!dragStateRef.current.dragging) return;
     const wasDrag = dragStateRef.current.moved;
     dragStateRef.current.dragging = false;
 
@@ -573,7 +648,7 @@ export function InteractiveStreetMap({
       const clickY = e.clientY - rect.top;
       const worldX = centerWorld.x - viewportSize.width / 2 + clickX;
       const worldY = centerWorld.y - viewportSize.height / 2 + clickY;
-      const coord = worldPxToLatLng(worldX, worldY, Math.min(zoom, 19));
+      const coord = worldPxToLatLng(worldX, worldY, Math.min(zoom, MAX_ZOOM));
       addDraftWaypoint(coord.lat, coord.lng);
     }
   };
@@ -584,10 +659,15 @@ export function InteractiveStreetMap({
       setMapCenter({ lat: gpsLatitude, lng: gpsLongitude });
       setZoom(18);
       onCenterChanged?.(gpsLatitude, gpsLongitude);
-      onSpeakText('Close-up street map centered on your live GPS at zoom 18.', true);
+      onSpeakText(
+        liveStreetAddress
+          ? `Close-up street map centered on your live GPS near ${liveStreetAddress}.`
+          : 'Close-up street map centered on your live GPS at zoom 18.',
+        true
+      );
     } else {
       onSpeakText(
-        'Checking your live GPS signal now. You can also drag, zoom, or enter a destination above.',
+        'Checking your live GPS signal now. You can also drag, zoom, or type a destination above.',
         true
       );
     }
@@ -609,7 +689,7 @@ export function InteractiveStreetMap({
       return;
     }
     onRequestCurrentGps();
-    setComputedGoogleRoute(null);
+    setComputedRoute(null);
     setIsRecordingTrail(true);
     if (gpsLatitude !== null && gpsLongitude !== null && draftPoints.length === 0) {
       setDraftPoints([
@@ -628,34 +708,40 @@ export function InteractiveStreetMap({
     );
   };
 
-  const canSaveCurrentRoute = Boolean(computedGoogleRoute) || draftPoints.length >= 2;
+  const canSaveCurrentRoute = Boolean(computedRoute) || draftPoints.length >= 2;
 
   const handleSaveRouteClick = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!canSaveCurrentRoute) {
       onSpeakText(
-        'Calculate an exact Google walking route or tap at least 2 points on the map before saving.',
+        'Calculate a free Valhalla walking route or tap at least 2 points on the map before saving.',
         true
       );
       return;
     }
 
     setIsCachingRouteTiles(true);
-    if (computedGoogleRoute) {
+    if (computedRoute) {
       const name =
         routeTitle.trim() ||
-        `${computedGoogleRoute.originLabel} to ${computedGoogleRoute.destinationLabel}`;
+        `${computedRoute.originLabel} to ${computedRoute.destinationLabel}`;
       onSaveMapRoute({
         name,
-        originLabel: computedGoogleRoute.originLabel,
-        destination: computedGoogleRoute.destinationLabel,
-        coordinates: computedGoogleRoute.polylineCoordinates,
-        totalMeters: computedGoogleRoute.totalDistanceMeters,
-        estimatedMinutes: computedGoogleRoute.estimatedMinutes,
-        steps: computedGoogleRoute.steps,
-        routeSource: 'google-routes',
+        originLabel: computedRoute.originLabel,
+        destination: computedRoute.destinationLabel,
+        coordinates: computedRoute.polylineCoordinates,
+        totalMeters: computedRoute.totalDistanceMeters,
+        estimatedMinutes: computedRoute.estimatedMinutes,
+        steps: computedRoute.steps,
+        routeSource: computedRoute.source,
       });
-      setComputedGoogleRoute(null);
+      if (!offlineMode && computedRoute.polylineCoordinates.length > 0) {
+        const sampled = computedRoute.polylineCoordinates.filter(
+          (_, idx) => idx % Math.max(1, Math.floor(computedRoute.polylineCoordinates.length / 8)) === 0
+        );
+        await cacheRouteTilesOffline(sampled);
+      }
+      setComputedRoute(null);
       setRouteTitle('');
       setIsCachingRouteTiles(false);
       return;
@@ -672,8 +758,7 @@ export function InteractiveStreetMap({
     setIsRecordingTrail(false);
     setRouteTitle('');
 
-    // Cache fallback map tiles for offline plotting only when not using Google Maps
-    if (!offlineMode && !useRealGoogleMap) {
+    if (!offlineMode) {
       await cacheRouteTilesOffline(draftPoints);
     }
     setIsCachingRouteTiles(false);
@@ -681,33 +766,28 @@ export function InteractiveStreetMap({
   };
 
   const userScreenPos =
-    !useRealGoogleMap && gpsLatitude !== null && gpsLongitude !== null
+    gpsLatitude !== null && gpsLongitude !== null
       ? projectToScreen(gpsLatitude, gpsLongitude)
       : null;
 
-  const polylinePointsStr = !useRealGoogleMap
-    ? displayedPolylineCoords
-        .map((pt) => {
-          const p = projectToScreen(pt.lat, pt.lng);
-          return `${p.x.toFixed(1)},${p.y.toFixed(1)}`;
-        })
-        .join(' ')
-    : '';
+  const polylinePointsStr = displayedPolylineCoords
+    .map((pt) => {
+      const p = projectToScreen(pt.lat, pt.lng);
+      return `${p.x.toFixed(1)},${p.y.toFixed(1)}`;
+    })
+    .join(' ');
 
-  const googleMapsDeepLink = `https://www.google.com/maps/@${mapCenter.lat.toFixed(6)},${mapCenter.lng.toFixed(6)},${zoom}z`;
+  const osmDeepLink = `https://www.openstreetmap.org/#map=${zoom}/${mapCenter.lat.toFixed(6)}/${mapCenter.lng.toFixed(6)}`;
 
   const cycleLayerStyle = () => {
-    setLayerStyle((prev) => {
-      if (useRealGoogleMap) {
-        return prev === 'street' ? 'hybrid' : prev === 'hybrid' ? 'satellite' : 'street';
-      }
-      return prev === 'street' ? 'satellite' : 'street';
-    });
+    setLayerStyle((prev) =>
+      prev === 'osm' ? 'cartodb' : prev === 'cartodb' ? 'satellite' : 'osm'
+    );
     setFailedTiles({});
   };
 
-  const googleMapTypeId: 'roadmap' | 'satellite' | 'hybrid' =
-    layerStyle === 'street' ? 'roadmap' : layerStyle === 'hybrid' ? 'hybrid' : 'satellite';
+  const layerLabel =
+    layerStyle === 'osm' ? 'OSM Street' : layerStyle === 'cartodb' ? 'CartoDB Clear' : 'Esri Aerial';
 
   return (
     <div className="p-5 space-y-3.5">
@@ -716,273 +796,340 @@ export function InteractiveStreetMap({
           <div className="flex items-center gap-2">
             <Route className="h-4 w-4 text-amber-500 dark:text-amber-400" aria-hidden="true" />
             <h2 className="font-display text-base font-bold text-stone-950 dark:text-stone-50">
-              Close-Up Google Street Map &amp; Route Saver
+              100% Free Open Street Map &amp; Route Saver
             </h2>
           </div>
           <p className="text-xs text-stone-600 dark:text-stone-400">
-            Get exact Google walking routes with real Street View photos for every step, and save them on the map for instant reuse.
+            Zero-API-key unlimited maps: OSM · CartoDB · Valhalla Pedestrian Routing · Nominatim · Photon · Panoramax Step Views.
           </p>
         </div>
 
         <a
-          href={googleMapsDeepLink}
+          href={osmDeepLink}
           target="_blank"
           rel="noopener noreferrer"
           className="inline-flex min-h-[36px] items-center gap-1 rounded-lg border border-stone-300 px-2.5 text-xs font-bold text-stone-800 hover:bg-stone-100 dark:border-white/15 dark:text-amber-300 dark:hover:bg-white/10 shrink-0"
         >
-          <span>Open Maps</span>
+          <span>Open OSM</span>
           <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
         </a>
       </div>
 
-      {/* Exact Google Walking Route Planner (Origin -> Destination) */}
+      {/* 100% Free Walking Route Planner with Photon Autocomplete & Nominatim Street Locator */}
       <form
         onSubmit={(e) => void handleComputeFromAddresses(e)}
         className="rounded-xl border border-stone-200 bg-stone-50 p-3 space-y-2 dark:border-white/10 dark:bg-white/[0.03]"
       >
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-          <input
-            type="text"
-            value={originInput}
-            onChange={(e) => setOriginInput(e.target.value)}
-            placeholder={
-              gpsLatitude !== null
-                ? 'Start: My Live GPS (or type start address)'
-                : 'Start address (leave blank for map center)'
-            }
-            aria-label="Route starting point address or leave blank for live GPS"
-            className="min-h-[42px] rounded-xl border border-stone-300 bg-white px-3 text-xs font-medium text-stone-950 placeholder:text-stone-500 dark:border-white/15 dark:bg-[#090B0E] dark:text-stone-50"
-          />
-          <input
-            type="text"
-            value={destinationInput}
-            onChange={(e) => setDestinationInput(e.target.value)}
-            placeholder="Destination (e.g., Central Station, Boots Pharmacy)"
-            aria-label="Route destination place or address"
-            className="min-h-[42px] rounded-xl border border-stone-300 bg-white px-3 text-xs font-medium text-stone-950 placeholder:text-stone-500 dark:border-white/15 dark:bg-[#090B0E] dark:text-stone-50"
-          />
+          {/* Origin Input + Photon Autocomplete */}
+          <div className="relative">
+            <input
+              type="text"
+              value={originInput}
+              onFocus={() => setShowOriginDropdown(true)}
+              onBlur={() => window.setTimeout(() => setShowOriginDropdown(false), 180)}
+              onChange={(e) => {
+                setOriginInput(e.target.value);
+                setSelectedOriginCoord(null);
+                setShowOriginDropdown(true);
+              }}
+              placeholder={
+                liveStreetAddress
+                  ? `Start: ${liveStreetAddress.slice(0, 34)}`
+                  : gpsLatitude !== null
+                    ? 'Start: My Live GPS (or type street)'
+                    : 'Start address (Photon autocomplete)'
+              }
+              aria-label="Route starting point address with free Photon suggestions"
+              className="min-h-[42px] w-full rounded-xl border border-stone-300 bg-white px-3 text-xs font-medium text-stone-950 placeholder:text-stone-500 dark:border-white/15 dark:bg-[#090B0E] dark:text-stone-50"
+            />
+            {showOriginDropdown && originSuggestions.length > 0 && (
+              <ul className="absolute left-0 right-0 top-full z-30 mt-1 max-h-44 overflow-y-auto rounded-xl border border-stone-300 bg-white shadow-xl dark:border-white/20 dark:bg-[#11151B]">
+                {originSuggestions.map((s, idx) => (
+                  <li key={`${s.lat}-${s.lng}-${idx}`}>
+                    <button
+                      type="button"
+                      onMouseDown={(ev) => {
+                        ev.preventDefault();
+                        setOriginInput(s.label);
+                        setSelectedOriginCoord({ lat: s.lat, lng: s.lng });
+                        setShowOriginDropdown(false);
+                        setMapCenter({ lat: s.lat, lng: s.lng });
+                      }}
+                      className="flex w-full items-start gap-2 px-3 py-2 text-left text-xs text-stone-800 hover:bg-amber-400/20 dark:text-stone-200 cursor-pointer"
+                    >
+                      <MapPin className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-500" aria-hidden="true" />
+                      <span className="line-clamp-2">{s.label}</span>
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+
+          {/* Destination Input + Photon Autocomplete */}
+          <div className="relative">
+            <input
+              type="text"
+              value={destinationInput}
+              onFocus={() => setShowDestDropdown(true)}
+              onBlur={() => window.setTimeout(() => setShowDestDropdown(false), 180)}
+              onChange={(e) => {
+                setDestinationInput(e.target.value);
+                setSelectedDestCoord(null);
+                setShowDestDropdown(true);
+              }}
+              placeholder="Destination (e.g., Central Station, Hospital)"
+              aria-label="Route destination place with free Photon autocomplete"
+              className="min-h-[42px] w-full rounded-xl border border-stone-300 bg-white px-3 text-xs font-medium text-stone-950 placeholder:text-stone-500 dark:border-white/15 dark:bg-[#090B0E] dark:text-stone-50"
+            />
+            {showDestDropdown && destSuggestions.length > 0 && (
+              <ul className="absolute left-0 right-0 top-full z-30 mt-1 max-h-44 overflow-y-auto rounded-xl border border-stone-300 bg-white shadow-xl dark:border-white/20 dark:bg-[#11151B]">
+                {destSuggestions.map((s, idx) => (
+                  <li key={`${s.lat}-${s.lng}-${idx}`}>
+                    <button
+                      type="button"
+                      onMouseDown={(ev) => {
+                        ev.preventDefault();
+                        setDestinationInput(s.label);
+                        setSelectedDestCoord({ lat: s.lat, lng: s.lng });
+                        setShowDestDropdown(false);
+                      }}
+                      className="flex w-full items-start gap-2 px-3 py-2 text-left text-xs text-stone-800 hover:bg-amber-400/20 dark:text-stone-200 cursor-pointer"
+                    >
+                      <MapPin className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-500" aria-hidden="true" />
+                      <span className="line-clamp-2">{s.label}</span>
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
           <button
             type="submit"
-            disabled={isComputingGoogleRoute || offlineMode || !destinationInput.trim()}
-            aria-label="Calculate exact Google Maps walking route and step-by-step Street View photos"
+            disabled={isComputingRoute || offlineMode || (!destinationInput.trim() && !selectedDestCoord)}
+            aria-label="Calculate 100% free Valhalla walking route with step views"
             className="inline-flex min-h-[42px] flex-1 items-center justify-center gap-1.5 rounded-xl bg-amber-400 px-3.5 text-xs font-bold text-stone-950 hover:bg-amber-300 disabled:opacity-45 whitespace-nowrap cursor-pointer"
           >
-            {isComputingGoogleRoute ? (
+            {isComputingRoute ? (
               <Loader2 className="h-4 w-4 animate-spin shrink-0" aria-hidden="true" />
             ) : (
               <Search className="h-4 w-4 shrink-0" aria-hidden="true" />
             )}
             <span>
-              {isComputingGoogleRoute
-                ? 'Calculating Exact Route...'
-                : 'Get Exact Google Walking Route'}
+              {isComputingRoute ? 'Calculating Free Route...' : 'Get Free Walking Route (Valhalla)'}
             </span>
           </button>
 
-          {draftPoints.length >= 2 && canCallGoogleRoutes && (
+          <button
+            type="button"
+            disabled={isLocatingStreet}
+            onClick={() => void handleReverseGeocodeCurrentSpot()}
+            aria-label="Find my current street address via free Nominatim geocoding"
+            className="inline-flex min-h-[42px] items-center justify-center gap-1.5 rounded-xl border border-stone-300 bg-white px-3 text-xs font-bold text-stone-800 hover:bg-stone-100 dark:border-white/15 dark:bg-white/[0.04] dark:text-stone-200 dark:hover:bg-white/10 whitespace-nowrap cursor-pointer"
+          >
+            <LocateFixed
+              className={`h-3.5 w-3.5 text-emerald-500 ${isLocatingStreet ? 'animate-spin' : ''}`}
+              aria-hidden="true"
+            />
+            <span>My Street</span>
+          </button>
+
+          {draftPoints.length >= 2 && !offlineMode && (
             <button
               type="button"
-              disabled={isComputingGoogleRoute}
-              onClick={() => void handleSnapPlottedPinsToGoogleRoute()}
+              disabled={isComputingRoute}
+              onClick={() => void handleSnapPlottedPinsToValhalla()}
               className="inline-flex min-h-[42px] items-center justify-center gap-1.5 rounded-xl border border-amber-400 bg-amber-400/15 px-3 text-xs font-bold text-amber-950 hover:bg-amber-400/25 dark:text-amber-300 whitespace-nowrap cursor-pointer"
             >
               <Route className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-              <span>Snap Pins to Google Route</span>
+              <span>Snap Pins via Valhalla</span>
             </button>
           )}
         </div>
 
-        {!serverGoogleMapsEnabled && !offlineMode && (
-          <p className="text-[11px] leading-relaxed text-stone-600 dark:text-stone-400">
-            Configure <code className="font-mono">VITE_GOOGLE_MAPS_API_KEY</code> and{' '}
-            <code className="font-mono">GOOGLE_MAPS_API_KEY</code> (or enable Google Maps in project settings) to activate live Google Maps rendering, Routes API exact walking paths, and real Street View step images.
-          </p>
-        )}
-
-        {googleRouteError && (
+        {routeError && (
           <p role="alert" className="text-xs font-semibold text-red-600 dark:text-red-400">
-            {googleRouteError}
+            {routeError}
           </p>
         )}
       </form>
 
-      {/* Interactive Close-Up Map Viewport (Real @vis.gl/react-google-maps when enabled, graceful offline/fallback when unconfigured) */}
+      {/* Interactive Close-Up Free Tile Map Viewport (OSM + CartoDB Voyager + Esri Aerial Satellite) */}
       <div
         ref={containerRef}
         role="application"
-        aria-label={`Close-up interactive street map at zoom level ${zoom}. Drag to pan or tap to place walking route waypoints.`}
+        aria-label={`Close-up interactive open street map at zoom level ${zoom}. Drag to pan or tap to place walking route waypoints.`}
         onPointerDown={handlePointerDown}
         onPointerMove={handlePointerMove}
         onPointerUp={handlePointerUp}
         className="relative h-72 sm:h-80 w-full overflow-hidden rounded-2xl border border-stone-300 bg-stone-900 select-none touch-none dark:border-white/15"
       >
-        {useRealGoogleMap ? (
-          <RealGoogleStreetMapView
-            apiKey={CLIENT_GOOGLE_MAPS_KEY}
-            languageCode={languageCode}
-            center={mapCenter}
-            zoom={zoom}
-            mapTypeId={googleMapTypeId}
-            plotMode={plotMode}
-            gpsLatitude={gpsLatitude}
-            gpsLongitude={gpsLongitude}
-            compassHeading={compassHeading}
-            polylineCoords={displayedPolylineCoords}
-            markerPoints={draftPoints}
-            routeSteps={displayedRouteSteps}
-            selectedStepIndex={safeStepIndex}
-            isShowingSavedRoute={isShowingSavedRoute}
-            onMapClick={(lat, lng) => {
-              if (plotMode) addDraftWaypoint(lat, lng);
-            }}
-            onSelectStepIndex={(idx) => {
-              setPreviewStepIndex(idx);
-              const step = displayedRouteSteps[idx];
-              if (step) {
-                onSpeakText(`Step ${idx + 1}: ${step.instruction}`, true);
-              }
-            }}
-            onCameraSync={(nextCenter, nextZoom) => {
-              setMapCenter(nextCenter);
-              if (nextZoom >= MIN_ZOOM && nextZoom <= MAX_ZOOM) {
-                setZoom(nextZoom);
-              }
-              onCenterChanged?.(nextCenter.lat, nextCenter.lng);
-            }}
-          />
-        ) : (
-          <>
-            {/* Fallback Close-Up Tile Layer (Offline Mode or before Google Maps API key is configured) */}
-            {visibleTiles.map((tile) =>
-              failedTiles[tile.key] ? (
-                <div
-                  key={tile.key}
-                  style={{
-                    position: 'absolute',
-                    left: `${tile.left}px`,
-                    top: `${tile.top}px`,
-                    width: `${TILE_SIZE}px`,
-                    height: `${TILE_SIZE}px`,
-                  }}
-                  className="border border-white/5 bg-stone-800/90"
-                />
-              ) : (
-                <img
-                  key={tile.key}
-                  src={tile.url}
-                  alt=""
-                  aria-hidden="true"
-                  draggable={false}
-                  referrerPolicy="no-referrer"
-                  onError={() => setFailedTiles((prev) => ({ ...prev, [tile.key]: true }))}
-                  style={{
-                    position: 'absolute',
-                    left: `${tile.left}px`,
-                    top: `${tile.top}px`,
-                    width: `${TILE_SIZE}px`,
-                    height: `${TILE_SIZE}px`,
-                  }}
-                  className="pointer-events-none select-none max-w-none"
-                />
-              )
-            )}
-
-            {/* SVG Route Polyline Overlay for local plotted routes */}
-            {displayedPolylineCoords.length >= 2 && (
-              <svg
-                aria-hidden="true"
-                width={viewportSize.width}
-                height={viewportSize.height}
-                className="pointer-events-none absolute inset-0"
-              >
-                <polyline
-                  points={polylinePointsStr}
-                  fill="none"
-                  stroke="rgba(12,10,9,0.75)"
-                  strokeWidth="8"
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                />
-                <polyline
-                  points={polylinePointsStr}
-                  fill="none"
-                  stroke={isShowingSavedRoute ? '#38BDF8' : '#FBBF24'}
-                  strokeWidth="4.5"
-                  strokeDasharray={isShowingSavedRoute ? undefined : '10 6'}
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                />
-              </svg>
-            )}
-
-            {/* Numbered Waypoint Markers */}
-            {displayedPolylineCoords.map((pt, idx) => {
-              const pos = projectToScreen(pt.lat, pt.lng);
-              const isStart = idx === 0;
-              const isEnd = idx === displayedPolylineCoords.length - 1 && idx > 0;
-              return (
-                <div
-                  key={`${pt.lat}-${pt.lng}-${idx}`}
-                  style={{
-                    left: `${pos.x}px`,
-                    top: `${pos.y}px`,
-                    transform: 'translate(-50%, -50%)',
-                  }}
-                  className={`pointer-events-none absolute flex h-7 w-7 items-center justify-center rounded-full border-2 border-white text-[11px] font-extrabold shadow-md ${
-                    isStart
-                      ? 'bg-emerald-600 text-white'
-                      : isEnd
-                        ? 'bg-red-600 text-white'
-                        : 'bg-amber-400 text-stone-950'
-                  }`}
-                >
-                  {isStart ? 'S' : isEnd ? 'E' : idx + 1}
-                </div>
-              );
-            })}
-
-            {/* Live Pulsing Blue GPS User Dot + Compass Direction Beam */}
-            {userScreenPos && (
-              <div
-                style={{
-                  left: `${userScreenPos.x}px`,
-                  top: `${userScreenPos.y}px`,
-                  transform: 'translate(-50%, -50%)',
-                }}
-                className="pointer-events-none absolute flex items-center justify-center"
-              >
-                <span className="absolute h-10 w-10 rounded-full bg-sky-500/30 animate-ping" />
-                {compassHeading !== null && (
-                  <div
-                    style={{ transform: `rotate(${compassHeading}deg)` }}
-                    className="absolute -top-5 flex flex-col items-center"
-                  >
-                    <div className="h-0 w-0 border-x-[6px] border-b-[12px] border-x-transparent border-b-sky-500/85" />
-                  </div>
-                )}
-                <span className="relative h-4 w-4 rounded-full border-2 border-white bg-sky-500 shadow-lg" />
-              </div>
-            )}
-          </>
+        {/* Free Tile Base Layer */}
+        {visibleTiles.map((tile) =>
+          failedTiles[tile.key] ? (
+            <div
+              key={tile.key}
+              style={{
+                position: 'absolute',
+                left: `${tile.left}px`,
+                top: `${tile.top}px`,
+                width: `${TILE_SIZE}px`,
+                height: `${TILE_SIZE}px`,
+              }}
+              className="border border-white/5 bg-stone-800/90"
+            />
+          ) : (
+            <img
+              key={tile.key}
+              src={tile.url}
+              alt=""
+              aria-hidden="true"
+              draggable={false}
+              referrerPolicy="no-referrer"
+              onError={() => setFailedTiles((prev) => ({ ...prev, [tile.key]: true }))}
+              style={{
+                position: 'absolute',
+                left: `${tile.left}px`,
+                top: `${tile.top}px`,
+                width: `${TILE_SIZE}px`,
+                height: `${TILE_SIZE}px`,
+              }}
+              className="pointer-events-none select-none max-w-none"
+            />
+          )
         )}
 
-        {/* Top-Left Layer Switcher & Live Zoom Readout */}
+        {/* Exact Valhalla / Plotted / Saved Footpath Polyline Overlay */}
+        {displayedPolylineCoords.length >= 2 && (
+          <svg
+            aria-hidden="true"
+            width={viewportSize.width}
+            height={viewportSize.height}
+            className="pointer-events-none absolute inset-0"
+          >
+            <polyline
+              points={polylinePointsStr}
+              fill="none"
+              stroke="rgba(12,10,9,0.8)"
+              strokeWidth="8.5"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            />
+            <polyline
+              points={polylinePointsStr}
+              fill="none"
+              stroke={isShowingSavedRoute ? '#38BDF8' : '#FBBF24'}
+              strokeWidth="4.5"
+              strokeDasharray={draftPoints.length >= 2 ? '10 6' : undefined}
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            />
+          </svg>
+        )}
+
+        {/* Clickable Numbered Step Markers for Computed / Saved Routes */}
+        {displayedRouteSteps.map((st, idx) => {
+          if (typeof st.lat !== 'number' || typeof st.lng !== 'number') return null;
+          const pos = projectToScreen(st.lat, st.lng);
+          if (
+            pos.x < -24 ||
+            pos.x > viewportSize.width + 24 ||
+            pos.y < -24 ||
+            pos.y > viewportSize.height + 24
+          ) {
+            return null;
+          }
+          const isSelected = idx === safeStepIndex;
+          const isStart = idx === 0;
+          const isEnd = idx === displayedRouteSteps.length - 1 && idx > 0;
+          return (
+            <button
+              key={st.id}
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                setPreviewStepIndex(idx);
+                onSpeakText(`Step ${idx + 1}: ${st.instruction}`, true);
+              }}
+              aria-label={`Select route step ${idx + 1}: ${st.instruction}`}
+              style={{
+                left: `${pos.x}px`,
+                top: `${pos.y}px`,
+                transform: 'translate(-50%, -50%)',
+              }}
+              className={`absolute flex h-7 w-7 items-center justify-center rounded-full border-2 border-white text-[11px] font-extrabold shadow-md transition-transform cursor-pointer ${
+                isSelected
+                  ? 'z-20 scale-125 bg-amber-400 text-stone-950 ring-2 ring-stone-950'
+                  : isStart
+                    ? 'z-10 bg-emerald-600 text-white'
+                    : isEnd
+                      ? 'z-10 bg-red-600 text-white'
+                      : 'z-10 bg-stone-900/90 text-white'
+              }`}
+            >
+              {isStart ? 'S' : isEnd ? 'E' : idx + 1}
+            </button>
+          );
+        })}
+
+        {/* Draft Pin Markers when plotting manually */}
+        {draftPoints.length === 1 && (() => {
+          const pos = projectToScreen(draftPoints[0].lat, draftPoints[0].lng);
+          return (
+            <div
+              style={{
+                left: `${pos.x}px`,
+                top: `${pos.y}px`,
+                transform: 'translate(-50%, -50%)',
+              }}
+              className="pointer-events-none absolute z-10 flex h-7 w-7 items-center justify-center rounded-full border-2 border-white bg-emerald-600 text-[11px] font-extrabold text-white shadow-md"
+            >
+              S
+            </div>
+          );
+        })()}
+
+        {/* Live Pulsing Blue GPS User Dot + Compass Direction Beam */}
+        {userScreenPos && (
+          <div
+            style={{
+              left: `${userScreenPos.x}px`,
+              top: `${userScreenPos.y}px`,
+              transform: 'translate(-50%, -50%)',
+            }}
+            className="pointer-events-none absolute z-20 flex items-center justify-center"
+          >
+            <span className="absolute h-10 w-10 rounded-full bg-sky-500/30 animate-ping" />
+            {compassHeading !== null && (
+              <div
+                style={{ transform: `rotate(${compassHeading}deg)` }}
+                className="absolute -top-5 flex flex-col items-center"
+              >
+                <div className="h-0 w-0 border-x-[6px] border-b-[12px] border-x-transparent border-b-sky-500/85" />
+              </div>
+            )}
+            <span className="relative h-4 w-4 rounded-full border-2 border-white bg-sky-500 shadow-lg" />
+          </div>
+        )}
+
+        {/* Top-Left Free Map Layer Switcher & Live Zoom Readout */}
         <div className="absolute left-2.5 top-2.5 z-10 flex items-center gap-1.5">
           <button
             type="button"
             onClick={cycleLayerStyle}
-            aria-label="Switch street map layer style"
+            aria-label="Switch free map tile layer between OSM Street, CartoDB Voyager, and Esri Aerial"
             className="inline-flex min-h-[38px] items-center gap-1.5 rounded-xl border border-white/25 bg-stone-950/90 px-3 text-xs font-bold text-white hover:bg-stone-900 shadow cursor-pointer"
           >
             <Layers className="h-3.5 w-3.5 text-amber-400" aria-hidden="true" />
-            <span className="capitalize">{layerStyle}</span>
+            <span>{layerLabel}</span>
           </button>
 
           <span className="rounded-xl border border-white/20 bg-stone-950/85 px-2.5 py-2 font-mono text-[11px] font-bold text-amber-300 shadow">
-            {zoom}x {useRealGoogleMap ? 'Google' : 'Map'}
+            {zoom}x Free
           </span>
         </div>
 
@@ -990,9 +1137,9 @@ export function InteractiveStreetMap({
         <div className="absolute right-2.5 top-2.5 z-10 flex flex-col gap-1.5">
           <button
             type="button"
-            onClick={() => setZoom((z) => Math.min(useRealGoogleMap ? MAX_ZOOM : 19, z + 1))}
-            disabled={zoom >= (useRealGoogleMap ? MAX_ZOOM : 19)}
-            aria-label="Zoom closer into street view"
+            onClick={() => setZoom((z) => Math.min(MAX_ZOOM, z + 1))}
+            disabled={zoom >= MAX_ZOOM}
+            aria-label="Zoom closer into street map"
             className="inline-flex h-10 w-10 items-center justify-center rounded-xl border border-white/25 bg-stone-950/90 text-white hover:bg-stone-900 disabled:opacity-45 shadow cursor-pointer"
           >
             <Plus className="h-4 w-4" aria-hidden="true" />
@@ -1001,7 +1148,7 @@ export function InteractiveStreetMap({
             type="button"
             onClick={() => setZoom((z) => Math.max(MIN_ZOOM, z - 1))}
             disabled={zoom <= MIN_ZOOM}
-            aria-label="Zoom out street view"
+            aria-label="Zoom out street map"
             className="inline-flex h-10 w-10 items-center justify-center rounded-xl border border-white/25 bg-stone-950/90 text-white hover:bg-stone-900 disabled:opacity-45 shadow cursor-pointer"
           >
             <Minus className="h-4 w-4" aria-hidden="true" />
@@ -1019,15 +1166,15 @@ export function InteractiveStreetMap({
         {/* Bottom Status Bar inside Map */}
         <div className="pointer-events-none absolute inset-x-2.5 bottom-2.5 z-10 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-white/15 bg-stone-950/88 px-3 py-1.5 text-[11px] font-medium text-stone-100 backdrop-blur-sm">
           <span className="truncate font-semibold">
-            {computedGoogleRoute
-              ? `Exact Google Route: ${computedGoogleRoute.steps.length} steps · ${totalRouteMeters}m (~${computedGoogleRoute.estimatedMinutes} min)`
+            {computedRoute
+              ? `Valhalla Walking Route: ${computedRoute.steps.length} steps · ${totalRouteMeters}m (~${computedRoute.estimatedMinutes} min)`
               : draftPoints.length > 0
                 ? `Plotting Route: ${draftPoints.length} pins · ${totalRouteMeters}m (~${Math.max(1, Math.round(totalRouteMeters / 75))} min)`
                 : isShowingSavedRoute && activeRoute
                   ? `Saved Route: ${activeRoute.name} (${activeRoute.totalDistanceText})`
                   : plotMode
-                    ? 'Tap anywhere on map to drop route pins or search above'
-                    : 'Drag to explore close-up streets'}
+                    ? 'Tap anywhere to drop pins or search with Photon above'
+                    : 'Drag to explore close-up open streets'}
           </span>
           <span className="font-mono tabular-nums text-stone-300">
             {mapCenter.lat.toFixed(4)}, {mapCenter.lng.toFixed(4)}
@@ -1035,7 +1182,7 @@ export function InteractiveStreetMap({
         </div>
       </div>
 
-      {/* Route Plotting & Live GPS Trail Controls (Easy for Sighted & Blind Users) */}
+      {/* Route Plotting & Live GPS Trail Controls */}
       <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
         <button
           type="button"
@@ -1102,11 +1249,11 @@ export function InteractiveStreetMap({
             type="button"
             onClick={() => {
               setDraftPoints([]);
-              setComputedGoogleRoute(null);
-              setGoogleRouteError(null);
+              setComputedRoute(null);
+              setRouteError(null);
               setIsRecordingTrail(false);
             }}
-            disabled={draftPoints.length === 0 && !computedGoogleRoute}
+            disabled={draftPoints.length === 0 && !computedRoute}
             aria-label="Clear plotted or computed route"
             className="inline-flex min-h-[42px] flex-1 items-center justify-center rounded-xl border border-stone-300 text-stone-700 hover:bg-red-500/10 hover:text-red-500 disabled:opacity-40 dark:border-white/15 dark:text-stone-300 cursor-pointer"
           >
@@ -1115,7 +1262,7 @@ export function InteractiveStreetMap({
         </div>
       </div>
 
-      {/* Save Exact Route Directly On Map (Preserves all Turn Steps, Bearings & Coordinates for Street View Reuse!) */}
+      {/* Save Route Directly On Map (Preserves all Turn Steps, Bearings & Coordinates + Caches Offline Tiles!) */}
       <form
         onSubmit={(e) => void handleSaveRouteClick(e)}
         className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2"
@@ -1127,7 +1274,7 @@ export function InteractiveStreetMap({
           placeholder={
             canSaveCurrentRoute
               ? `Name this ${totalRouteMeters}m route (e.g., Home to Pharmacy)`
-              : 'Get Exact Google Route or plot 2+ pins, then save...'
+              : 'Get Free Walking Route or plot 2+ pins, then save...'
           }
           aria-label="Route name to save on close-up street map"
           className="min-h-[44px] flex-1 rounded-xl border border-stone-300 bg-stone-50 px-3.5 text-sm text-stone-950 placeholder:text-stone-500 dark:border-white/15 dark:bg-[#090B0E] dark:text-stone-50"
@@ -1135,7 +1282,7 @@ export function InteractiveStreetMap({
         <button
           type="submit"
           disabled={!canSaveCurrentRoute || isCachingRouteTiles}
-          aria-label="Save route on close-up street map with step coordinates and Street View previews"
+          aria-label="Save route on close-up street map for instant offline and step-photo reuse"
           className="inline-flex min-h-[44px] items-center justify-center gap-2 rounded-xl bg-emerald-600 px-4 text-xs font-bold text-white hover:bg-emerald-500 disabled:opacity-45 whitespace-nowrap cursor-pointer"
         >
           <BookmarkCheck className="h-4 w-4 shrink-0" aria-hidden="true" />
@@ -1143,34 +1290,34 @@ export function InteractiveStreetMap({
         </button>
       </form>
 
-      {/* Real Step-by-Step Street View Image Gallery (Works for BOTH Fresh Exact Google Routes AND Saved Routes!) */}
+      {/* Free Step-by-Step Street View Gallery (Panoramax + Wikimedia + 19x Esri Aerial) */}
       {displayedRouteSteps.length > 0 && activePreviewStep && (
         <div className="space-y-2.5 pt-1">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2">
               <Compass className="h-4 w-4 text-amber-500 dark:text-amber-400 shrink-0" aria-hidden="true" />
               <h3 className="font-display text-sm font-bold text-stone-950 dark:text-stone-50">
-                {computedGoogleRoute
-                  ? 'Exact Route Step Images'
+                {computedRoute
+                  ? 'Free Route Step Views'
                   : isShowingSavedRoute && activeRoute
-                    ? `Saved Route Step Images: ${activeRoute.name}`
-                    : 'Plotted Route Step Images'}
+                    ? `Saved Route Step Views: ${activeRoute.name}`
+                    : 'Plotted Route Step Views'}
               </h3>
             </div>
 
             <div className="flex items-center gap-1.5">
-              {isShowingSavedRoute && canCallGoogleRoutes && (
+              {isShowingSavedRoute && !offlineMode && (
                 <button
                   type="button"
-                  disabled={isComputingGoogleRoute}
+                  disabled={isComputingRoute}
                   onClick={() => void handleRefreshSavedRouteLive()}
                   className="inline-flex min-h-[34px] items-center gap-1 rounded-lg border border-stone-300 px-2.5 text-[11px] font-bold text-stone-800 hover:bg-stone-100 dark:border-white/15 dark:text-amber-300 dark:hover:bg-white/10 cursor-pointer"
                 >
                   <RefreshCw
-                    className={`h-3.5 w-3.5 ${isComputingGoogleRoute ? 'animate-spin' : ''}`}
+                    className={`h-3.5 w-3.5 ${isComputingRoute ? 'animate-spin' : ''}`}
                     aria-hidden="true"
                   />
-                  <span>Refresh Live Route</span>
+                  <span>Refresh Valhalla</span>
                 </button>
               )}
               <button
@@ -1194,17 +1341,14 @@ export function InteractiveStreetMap({
             </div>
           </div>
 
-          {/* Active Step Real Google Street View Photo Card */}
           <StepStreetViewCard
             step={activePreviewStep}
             stepNumber={safeStepIndex + 1}
             totalSteps={displayedRouteSteps.length}
-            googleMapsEnabled={serverGoogleMapsEnabled}
             offlineMode={offlineMode}
             onSpeakText={onSpeakText}
           />
 
-          {/* Step-by-Step Prev / Selector / Next Controls */}
           <div className="flex items-center justify-between gap-2">
             <button
               type="button"
@@ -1213,7 +1357,12 @@ export function InteractiveStreetMap({
                 const nextIdx = Math.max(0, safeStepIndex - 1);
                 setPreviewStepIndex(nextIdx);
                 const s = displayedRouteSteps[nextIdx];
-                if (s) onSpeakText(`Step ${nextIdx + 1}: ${s.instruction}`, true);
+                if (s) {
+                  if (typeof s.lat === 'number' && typeof s.lng === 'number') {
+                    setMapCenter({ lat: s.lat, lng: s.lng });
+                  }
+                  onSpeakText(`Step ${nextIdx + 1}: ${s.instruction}`, true);
+                }
               }}
               className="inline-flex min-h-[40px] items-center gap-1 rounded-xl border border-stone-300 px-3 text-xs font-bold text-stone-800 hover:bg-stone-100 disabled:opacity-40 dark:border-white/15 dark:text-stone-200 dark:hover:bg-white/10 cursor-pointer"
             >
@@ -1232,7 +1381,12 @@ export function InteractiveStreetMap({
                 const nextIdx = Math.min(displayedRouteSteps.length - 1, safeStepIndex + 1);
                 setPreviewStepIndex(nextIdx);
                 const s = displayedRouteSteps[nextIdx];
-                if (s) onSpeakText(`Step ${nextIdx + 1}: ${s.instruction}`, true);
+                if (s) {
+                  if (typeof s.lat === 'number' && typeof s.lng === 'number') {
+                    setMapCenter({ lat: s.lat, lng: s.lng });
+                  }
+                  onSpeakText(`Step ${nextIdx + 1}: ${s.instruction}`, true);
+                }
               }}
               className="inline-flex min-h-[40px] items-center gap-1 rounded-xl bg-stone-900 px-3 text-xs font-bold text-white hover:bg-stone-800 disabled:opacity-40 dark:bg-amber-400 dark:text-stone-950 dark:hover:bg-amber-300 cursor-pointer"
             >
@@ -1241,9 +1395,8 @@ export function InteractiveStreetMap({
             </button>
           </div>
 
-          {/* Clickable Turn-by-Turn Step List (tap any step to jump Street View & map pin immediately) */}
           <ol
-            aria-label="Turn-by-turn walking steps with Street View previews"
+            aria-label="Turn-by-turn walking steps with free street view previews"
             className="max-h-48 space-y-1 overflow-y-auto rounded-xl border border-stone-200 bg-stone-50 p-2 dark:border-white/10 dark:bg-white/[0.02]"
           >
             {displayedRouteSteps.map((st, idx) => {

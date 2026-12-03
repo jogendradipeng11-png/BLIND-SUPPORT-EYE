@@ -1,55 +1,65 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Camera,
   Compass,
   ExternalLink,
   Eye,
-  RotateCcw,
-  RotateCw,
+  Layers,
+  Navigation,
   Volume2,
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
 import type { RouteWaypoint } from '../types/navigation';
-import { cardinalFromBearing } from '../lib/offlineMapStore';
+import { cardinalFromBearing, latLngToWorldPx } from '../lib/offlineMapStore';
 
 interface StepStreetViewCardProps {
   step: RouteWaypoint;
   stepNumber: number;
   totalSteps: number;
-  googleMapsEnabled: boolean;
+  googleMapsEnabled?: boolean;
   offlineMode: boolean;
   compact?: boolean;
   onSpeakText: (text: string, urgent?: boolean) => void;
 }
 
-interface StreetViewMetaState {
-  checkedKey: string;
+interface FreeStepPhotoState {
   loading: boolean;
   available: boolean;
-  date: string | null;
-  copyright: string | null;
-  reason?: string;
+  source: 'panoramax' | 'wikimedia' | 'satellite-intersection';
+  imageUrl: string | null;
+  viewerUrl: string | null;
+  attribution: string;
+  captureDate: string | null;
 }
 
+/**
+ * 100% Free Zero-API-Key Step Visual Card:
+ * 1. Tries real open street-level photos via Panoramax & Wikimedia Commons (/api/maps/free-step-view)
+ * 2. Always offers & gracefully falls back to a crisp 19x Close-Up Aerial Satellite / Street Intersection
+ *    visual grid (Esri World Imagery + OpenStreetMap) with a vivid walking direction arrow —
+ *    works 100% free with ZERO API keys for both fresh Valhalla routes AND reopened Saved Routes!
+ */
 export function StepStreetViewCard({
   step,
   stepNumber,
   totalSteps,
-  googleMapsEnabled,
   offlineMode,
   compact = false,
   onSpeakText,
 }: StepStreetViewCardProps) {
-  const [headingOffset, setHeadingOffset] = useState<number>(0);
-  const [fov, setFov] = useState<number>(90);
-  const [imgFailed, setImgFailed] = useState<boolean>(false);
-  const [meta, setMeta] = useState<StreetViewMetaState>({
-    checkedKey: '',
+  const [preferAerial, setPreferAerial] = useState<boolean>(false);
+  const [zoomedIn, setZoomedIn] = useState<boolean>(false);
+  const [photoFailed, setPhotoFailed] = useState<boolean>(false);
+  const [aerialLayer, setAerialLayer] = useState<'satellite' | 'street'>('satellite');
+  const [photoState, setPhotoState] = useState<FreeStepPhotoState>({
     loading: false,
     available: false,
-    date: null,
-    copyright: null,
+    source: 'satellite-intersection',
+    imageUrl: null,
+    viewerUrl: null,
+    attribution: 'OpenStreetMap & Esri World Imagery (Free)',
+    captureDate: null,
   });
 
   const hasCoords =
@@ -58,200 +68,271 @@ export function StepStreetViewCard({
     Number.isFinite(step.lat) &&
     Number.isFinite(step.lng);
 
-  // Reset camera POV offset whenever user switches steps
   useEffect(() => {
-    setHeadingOffset(0);
-    setFov(90);
-    setImgFailed(false);
+    setPhotoFailed(false);
+    setZoomedIn(false);
+    setPreferAerial(false);
   }, [step.id, step.lat, step.lng]);
 
-  // Query free Street View Metadata endpoint before loading static Street View image
   useEffect(() => {
-    if (!hasCoords || !googleMapsEnabled || offlineMode) {
-      setMeta({
-        checkedKey: '',
+    if (!hasCoords || offlineMode) {
+      setPhotoState({
         loading: false,
         available: false,
-        date: null,
-        copyright: null,
-        reason: offlineMode
-          ? 'OFFLINE'
-          : !googleMapsEnabled
-            ? 'MAPS_KEY_NOT_CONFIGURED'
-            : 'NO_COORDS',
+        source: 'satellite-intersection',
+        imageUrl: null,
+        viewerUrl: null,
+        attribution: offlineMode ? 'Offline Close-Up Tile Cache' : 'No step coordinates',
+        captureDate: null,
       });
       return;
     }
 
-    const key = `${step.lat!.toFixed(5)},${step.lng!.toFixed(5)}`;
     let cancelled = false;
-    setMeta((prev) => ({ ...prev, checkedKey: key, loading: true }));
-    setImgFailed(false);
+    setPhotoState((prev) => ({ ...prev, loading: true }));
 
-    fetch(`/api/maps/streetview/metadata?lat=${step.lat}&lng=${step.lng}`)
+    fetch(
+      `/api/maps/free-step-view?lat=${step.lat}&lng=${step.lng}&heading=${Math.round(
+        step.targetBearing || 0
+      )}`
+    )
       .then((res) => res.json())
-      .then((data: { available?: boolean; date?: string | null; copyright?: string | null; reason?: string }) => {
-        if (cancelled) return;
-        setMeta({
-          checkedKey: key,
-          loading: false,
-          available: Boolean(data.available),
-          date: data.date ?? null,
-          copyright: data.copyright ?? null,
-          reason: data.reason,
-        });
-      })
+      .then(
+        (data: {
+          available?: boolean;
+          source?: 'panoramax' | 'wikimedia' | 'satellite-intersection';
+          imageUrl?: string | null;
+          viewerUrl?: string | null;
+          attribution?: string;
+          captureDate?: string | null;
+        }) => {
+          if (cancelled) return;
+          setPhotoState({
+            loading: false,
+            available: Boolean(data.available && data.imageUrl),
+            source: data.source || 'satellite-intersection',
+            imageUrl: data.imageUrl || null,
+            viewerUrl: data.viewerUrl || null,
+            attribution: data.attribution || 'Open Street Imagery (Free)',
+            captureDate: data.captureDate || null,
+          });
+        }
+      )
       .catch(() => {
         if (cancelled) return;
-        setMeta({
-          checkedKey: key,
+        setPhotoState({
           loading: false,
           available: false,
-          date: null,
-          copyright: null,
-          reason: 'NETWORK_ERROR',
+          source: 'satellite-intersection',
+          imageUrl: null,
+          viewerUrl: null,
+          attribution: 'Esri Satellite & OpenStreetMap (Free)',
+          captureDate: null,
         });
       });
 
     return () => {
       cancelled = true;
     };
-  }, [googleMapsEnabled, hasCoords, offlineMode, step.lat, step.lng]);
+  }, [hasCoords, offlineMode, step.lat, step.lng, step.targetBearing]);
 
-  const effectiveHeading = ((Math.round(step.targetBearing + headingOffset) % 360) + 360) % 360;
+  // Build crisp 3x3 close-up tile grid centered exactly on (step.lat, step.lng) at zoom 18/19
+  const aerialGrid = useMemo(() => {
+    if (!hasCoords) return null;
+    const z = zoomedIn ? 19 : 18;
+    const world = latLngToWorldPx(step.lat!, step.lng!, z);
+    const centerTileX = Math.floor(world.x / 256);
+    const centerTileY = Math.floor(world.y / 256);
+    const offsetX = world.x - centerTileX * 256; // 0..256 within center tile
+    const offsetY = world.y - centerTileY * 256;
+    const maxIdx = Math.pow(2, z);
+
+    const tiles: Array<{ key: string; url: string; dx: number; dy: number }> = [];
+    for (let dy = -1; dy <= 1; dy++) {
+      const ty = centerTileY + dy;
+      if (ty < 0 || ty >= maxIdx) continue;
+      for (let dx = -1; dx <= 1; dx++) {
+        const tx = ((centerTileX + dx) % maxIdx + maxIdx) % maxIdx;
+        const url =
+          aerialLayer === 'satellite'
+            ? `https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/${z}/${ty}/${tx}`
+            : `https://tile.openstreetmap.org/${z}/${tx}/${ty}.png`;
+        tiles.push({ key: `${aerialLayer}-${z}-${tx}-${ty}`, url, dx, dy });
+      }
+    }
+    return { tiles, offsetX, offsetY, z };
+  }, [aerialLayer, hasCoords, step.lat, step.lng, zoomedIn]);
+
+  const showStreetPhoto =
+    !preferAerial && !photoFailed && !offlineMode && photoState.available && Boolean(photoState.imageUrl);
+
   const approxSteps = Math.max(1, Math.round(step.distanceMeters / 0.72));
-
-  const streetViewImageUrl =
-    hasCoords && googleMapsEnabled && !offlineMode && meta.available
-      ? `/api/maps/streetview?lat=${step.lat}&lng=${step.lng}&heading=${effectiveHeading}&fov=${fov}&pitch=0&size=640x360`
-      : null;
-
-  const externalStreetViewUrl = hasCoords
-    ? `https://www.google.com/maps/@?api=1&map_action=pano&viewpoint=${step.lat},${step.lng}&heading=${effectiveHeading}&pitch=0&fov=${fov}`
-    : null;
+  const heading = ((Math.round(step.targetBearing) % 360) + 360) % 360;
+  const openViewerUrl =
+    photoState.viewerUrl ||
+    (hasCoords
+      ? `https://www.openstreetmap.org/?mlat=${step.lat}&mlon=${step.lng}#map=19/${step.lat}/${step.lng}`
+      : null);
 
   const speakFullStep = () => {
     onSpeakText(
       `Step ${stepNumber} of ${totalSteps}: ${step.instruction} Distance ${step.distanceMeters} meters, about ${approxSteps} walking steps, heading ${cardinalFromBearing(
-        step.targetBearing
-      )} at ${step.targetBearing} degrees. ${step.landmarkCue}`,
+        heading
+      )} at ${heading} degrees. ${step.landmarkCue}`,
       true
     );
   };
 
   return (
     <div className="overflow-hidden rounded-xl border border-stone-200 bg-stone-50 dark:border-white/15 dark:bg-[#0D1117]">
-      {/* Real Google Street View Visual Frame */}
+      {/* Real Free Street Photo (Panoramax / Wikimedia) OR Guaranteed 19x Close-Up Aerial Intersection View */}
       <div
         className={`relative w-full overflow-hidden bg-stone-900 ${
           compact ? 'h-40 sm:h-44' : 'h-48 sm:h-56'
         }`}
       >
-        {streetViewImageUrl && !imgFailed ? (
+        {showStreetPhoto ? (
           <>
             <img
-              src={streetViewImageUrl}
-              alt={`Google Street View for step ${stepNumber}: ${step.instruction}`}
-              onError={() => setImgFailed(true)}
-              className="h-full w-full object-cover"
+              src={photoState.imageUrl!}
+              alt={`Street view for step ${stepNumber}: ${step.instruction}`}
+              onError={() => setPhotoFailed(true)}
+              className={`h-full w-full object-cover transition-transform duration-300 ${
+                zoomedIn ? 'scale-125' : 'scale-100'
+              }`}
             />
-            {/* Top-left Step Badge + Walking Direction */}
             <div className="pointer-events-none absolute left-2.5 top-2.5 flex items-center gap-1.5 rounded-lg bg-stone-950/85 px-2.5 py-1 text-[11px] font-bold text-white backdrop-blur-sm">
               <Eye className="h-3.5 w-3.5 text-amber-400" aria-hidden="true" />
               <span>
-                Step {stepNumber}/{totalSteps} · Street View ({effectiveHeading}°{' '}
-                {cardinalFromBearing(effectiveHeading)})
+                Step {stepNumber}/{totalSteps} ·{' '}
+                {photoState.source === 'panoramax' ? 'Panoramax Street View' : 'Street Photo'} (
+                {heading}° {cardinalFromBearing(heading)})
+              </span>
+            </div>
+            <div className="pointer-events-none absolute bottom-2 right-2.5 rounded bg-stone-950/80 px-2 py-0.5 text-[10px] font-medium text-stone-200">
+              {[photoState.attribution, photoState.captureDate].filter(Boolean).join(' · ')}
+            </div>
+          </>
+        ) : hasCoords && aerialGrid ? (
+          <div className="relative h-full w-full overflow-hidden bg-stone-900">
+            {/* Centered 3x3 Close-Up Tile Grid */}
+            <div
+              className="pointer-events-none absolute left-1/2 top-1/2"
+              style={{
+                transform: `translate(${-aerialGrid.offsetX}px, ${-aerialGrid.offsetY}px)`,
+              }}
+            >
+              {aerialGrid.tiles.map((t) => (
+                <img
+                  key={t.key}
+                  src={t.url}
+                  alt=""
+                  aria-hidden="true"
+                  draggable={false}
+                  referrerPolicy="no-referrer"
+                  style={{
+                    position: 'absolute',
+                    left: `${t.dx * 256}px`,
+                    top: `${t.dy * 256}px`,
+                    width: '256px',
+                    height: '256px',
+                  }}
+                  className="max-w-none select-none"
+                />
+              ))}
+            </div>
+
+            {/* Center Step Pin + Walking Heading Arrow */}
+            <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
+              <div className="relative flex items-center justify-center">
+                <div
+                  style={{ transform: `rotate(${heading}deg)` }}
+                  className="flex h-12 w-12 items-center justify-center rounded-full border-2 border-white bg-amber-400/90 text-stone-950 shadow-lg"
+                >
+                  <Navigation className="h-6 w-6 fill-stone-950" aria-hidden="true" />
+                </div>
+              </div>
+            </div>
+
+            <div className="pointer-events-none absolute left-2.5 top-2.5 flex items-center gap-1.5 rounded-lg bg-stone-950/85 px-2.5 py-1 text-[11px] font-bold text-white backdrop-blur-sm">
+              <Compass className="h-3.5 w-3.5 text-amber-400" aria-hidden="true" />
+              <span>
+                Step {stepNumber}/{totalSteps} · {aerialGrid.z}x{' '}
+                {aerialLayer === 'satellite' ? 'Close-Up Aerial' : 'Street Map'} ({heading}°{' '}
+                {cardinalFromBearing(heading)})
               </span>
             </div>
 
-            {/* Bottom attribution & capture date from Street View Metadata */}
-            {(meta.date || meta.copyright) && (
-              <div className="pointer-events-none absolute bottom-2 right-2.5 rounded bg-stone-950/80 px-2 py-0.5 text-[10px] font-medium text-stone-200">
-                {[meta.copyright || '© Google', meta.date].filter(Boolean).join(' · ')}
-              </div>
-            )}
-          </>
+            <div className="pointer-events-none absolute bottom-2 right-2.5 rounded bg-stone-950/80 px-2 py-0.5 text-[10px] font-medium text-stone-200">
+              {photoState.loading
+                ? 'Checking free street photo...'
+                : aerialLayer === 'satellite'
+                  ? 'Free Esri Aerial Close-Up'
+                  : 'Free OpenStreetMap Close-Up'}
+            </div>
+          </div>
         ) : (
           <div className="flex h-full w-full flex-col items-center justify-center gap-2 px-4 text-center text-stone-300">
             <Camera className="h-6 w-6 text-amber-400" aria-hidden="true" />
             <p className="text-xs font-semibold text-stone-100">
-              {meta.loading
-                ? 'Loading real Google Street View image for this step...'
-                : offlineMode
-                  ? 'Offline Mode — Saved compass & spoken step guidance active'
-                  : !googleMapsEnabled
-                    ? 'Enable Google Maps Platform to display live Street View photos for each step'
-                    : !hasCoords
-                      ? 'Audio-only step (no GPS coordinates saved on this step)'
-                      : 'No outdoor Google Street View panorama within 50m of this footpath step'}
+              Audio-guided step — follow compass heading {heading}° {cardinalFromBearing(heading)}
             </p>
-            {hasCoords && (
-              <p className="font-mono text-[11px] text-stone-400">
-                {step.lat!.toFixed(5)}, {step.lng!.toFixed(5)} · Heading {step.targetBearing}°{' '}
-                {cardinalFromBearing(step.targetBearing)}
-              </p>
-            )}
           </div>
         )}
       </div>
 
-      {/* Camera POV Rotation Controls & 360° Deep Link */}
+      {/* Free View Mode Toggle, Zoom, Open Map & Speak Controls */}
       <div className="flex flex-wrap items-center justify-between gap-1.5 border-b border-stone-200 bg-white px-3 py-2 dark:border-white/10 dark:bg-[#11151B]">
         <div className="flex items-center gap-1">
+          {photoState.available && photoState.imageUrl && !photoFailed && (
+            <button
+              type="button"
+              onClick={() => setPreferAerial((prev) => !prev)}
+              className="inline-flex min-h-[34px] items-center gap-1 rounded-lg border border-stone-300 px-2 text-[11px] font-bold text-stone-800 hover:bg-stone-100 dark:border-white/15 dark:text-stone-200 dark:hover:bg-white/10 cursor-pointer"
+            >
+              <Eye className="h-3.5 w-3.5 text-amber-500" aria-hidden="true" />
+              <span>{preferAerial ? 'Street Photo' : 'Aerial View'}</span>
+            </button>
+          )}
+
+          {!showStreetPhoto && hasCoords && (
+            <button
+              type="button"
+              onClick={() =>
+                setAerialLayer((prev) => (prev === 'satellite' ? 'street' : 'satellite'))
+              }
+              className="inline-flex min-h-[34px] items-center gap-1 rounded-lg border border-stone-300 px-2 text-[11px] font-bold text-stone-800 hover:bg-stone-100 dark:border-white/15 dark:text-stone-200 dark:hover:bg-white/10 cursor-pointer"
+            >
+              <Layers className="h-3.5 w-3.5 text-amber-500" aria-hidden="true" />
+              <span>{aerialLayer === 'satellite' ? 'OSM Street' : 'Satellite'}</span>
+            </button>
+          )}
+
           <button
             type="button"
-            disabled={!streetViewImageUrl || imgFailed}
-            onClick={() => setHeadingOffset((prev) => prev - 45)}
-            aria-label="Rotate Street View left 45 degrees"
+            disabled={!hasCoords}
+            onClick={() => setZoomedIn((prev) => !prev)}
+            aria-label={zoomedIn ? 'Zoom out step image' : 'Zoom closer into step image'}
             className="inline-flex min-h-[34px] items-center gap-1 rounded-lg border border-stone-300 px-2 text-[11px] font-bold text-stone-800 hover:bg-stone-100 disabled:opacity-40 dark:border-white/15 dark:text-stone-200 dark:hover:bg-white/10 cursor-pointer"
           >
-            <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
-            <span>Left</span>
-          </button>
-          <button
-            type="button"
-            disabled={!streetViewImageUrl || imgFailed || headingOffset === 0}
-            onClick={() => setHeadingOffset(0)}
-            aria-label="Center Street View straight ahead along walking path"
-            className="inline-flex min-h-[34px] items-center gap-1 rounded-lg border border-stone-300 px-2 text-[11px] font-bold text-stone-800 hover:bg-stone-100 disabled:opacity-40 dark:border-white/15 dark:text-stone-200 dark:hover:bg-white/10 cursor-pointer"
-          >
-            <Compass className="h-3.5 w-3.5 text-amber-500 dark:text-amber-400" aria-hidden="true" />
-            <span>Ahead</span>
-          </button>
-          <button
-            type="button"
-            disabled={!streetViewImageUrl || imgFailed}
-            onClick={() => setHeadingOffset((prev) => prev + 45)}
-            aria-label="Rotate Street View right 45 degrees"
-            className="inline-flex min-h-[34px] items-center gap-1 rounded-lg border border-stone-300 px-2 text-[11px] font-bold text-stone-800 hover:bg-stone-100 disabled:opacity-40 dark:border-white/15 dark:text-stone-200 dark:hover:bg-white/10 cursor-pointer"
-          >
-            <span>Right</span>
-            <RotateCw className="h-3.5 w-3.5" aria-hidden="true" />
-          </button>
-          <button
-            type="button"
-            disabled={!streetViewImageUrl || imgFailed}
-            onClick={() => setFov((prev) => (prev <= 60 ? 90 : 55))}
-            aria-label={fov <= 60 ? 'Zoom out Street View' : 'Zoom in Street View'}
-            className="inline-flex min-h-[34px] items-center justify-center rounded-lg border border-stone-300 px-2 text-[11px] font-bold text-stone-800 hover:bg-stone-100 disabled:opacity-40 dark:border-white/15 dark:text-stone-200 dark:hover:bg-white/10 cursor-pointer"
-          >
-            {fov <= 60 ? (
+            {zoomedIn ? (
               <ZoomOut className="h-3.5 w-3.5" aria-hidden="true" />
             ) : (
               <ZoomIn className="h-3.5 w-3.5" aria-hidden="true" />
             )}
+            <span>{zoomedIn ? '18x' : '19x'}</span>
           </button>
         </div>
 
         <div className="flex items-center gap-1.5">
-          {externalStreetViewUrl && (
+          {openViewerUrl && (
             <a
-              href={externalStreetViewUrl}
+              href={openViewerUrl}
               target="_blank"
               rel="noopener noreferrer"
               className="inline-flex min-h-[34px] items-center gap-1 rounded-lg border border-stone-300 px-2 text-[11px] font-bold text-stone-800 hover:bg-stone-100 dark:border-white/15 dark:text-amber-300 dark:hover:bg-white/10"
             >
-              <span>360° View</span>
+              <span>{photoState.source === 'panoramax' ? '360° Free' : 'Open OSM'}</span>
               <ExternalLink className="h-3 w-3" aria-hidden="true" />
             </a>
           )}
@@ -276,8 +357,8 @@ export function StepStreetViewCard({
             {step.maneuver ? ` · ${step.maneuver.replace(/_/g, ' ')}` : ''}
           </span>
           <span>
-            {step.distanceMeters}m (~{approxSteps} steps) · {step.targetBearing}°{' '}
-            {cardinalFromBearing(step.targetBearing)}
+            {step.distanceMeters}m (~{approxSteps} steps) · {heading}°{' '}
+            {cardinalFromBearing(heading)}
           </span>
         </div>
         <p className="text-sm font-semibold leading-snug text-stone-950 dark:text-stone-100">

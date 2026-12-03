@@ -700,6 +700,7 @@ const VOICE_ORCHESTRATE_SCHEMA = {
         'open_tab',
         'cache_offline_model',
         'open_map',
+        'plan_route',
         'toggle_safe_tap',
         'explain_buttons',
         'answer_camera',
@@ -1162,9 +1163,8 @@ async function startServer() {
     }
   });
 
-  // --- Google Maps Platform Server-Side Proxy Helpers (Routes API v2 + Street View Static API) ---
-  const getGoogleMapsServerKey = (): string =>
-    (process.env.GOOGLE_MAPS_API_KEY || process.env.VITE_GOOGLE_MAPS_API_KEY || '').trim();
+  // --- 100% Free, Zero-API-Key Open-Source Mapping Stack (OSM + CartoDB + Valhalla + Nominatim + Photon + Panoramax) ---
+  const FREE_OSM_USER_AGENT = 'ClearWayAccessibleNav/1.0 (+https://clearway-voice.local)';
 
   const isValidLatLng = (lat: unknown, lng: unknown): boolean =>
     typeof lat === 'number' &&
@@ -1176,7 +1176,11 @@ async function startServer() {
     lng >= -180 &&
     lng <= 180;
 
-  const decodeGooglePolyline = (encoded: string): Array<{ lat: number; lng: number }> => {
+  // Decodes encoded polyline strings (Valhalla uses precision 1e6; OSRM/Google use precision 1e5)
+  const decodeEncodedPolyline = (
+    encoded: string,
+    precision = 1e6
+  ): Array<{ lat: number; lng: number }> => {
     const points: Array<{ lat: number; lng: number }> = [];
     let index = 0;
     let lat = 0;
@@ -1202,8 +1206,8 @@ async function startServer() {
       lng += result & 1 ? ~(result >> 1) : result >> 1;
 
       points.push({
-        lat: Number((lat / 1e5).toFixed(6)),
-        lng: Number((lng / 1e5).toFixed(6)),
+        lat: Number((lat / precision).toFixed(6)),
+        lng: Number((lng / precision).toFixed(6)),
       });
     }
     return points;
@@ -1225,258 +1229,664 @@ async function startServer() {
     return Math.round((toDeg(Math.atan2(y, x)) + 360) % 360);
   };
 
-  const buildRoutesWaypoint = (
-    input: unknown
-  ): { address?: string; location?: { latLng: { latitude: number; longitude: number } } } | null => {
-    if (typeof input === 'string') {
-      const trimmed = input.trim();
-      if (!trimmed || trimmed.length > 260) return null;
-      return { address: trimmed };
+  // Free Forward Geocoding: Nominatim primary + Photon instant fallback (Zero API Key!)
+  const geocodePlaceFree = async (
+    query: string,
+    biasLat?: number,
+    biasLng?: number
+  ): Promise<{ lat: number; lng: number; label: string } | null> => {
+    const trimmed = query.trim().slice(0, 220);
+    if (!trimmed) return null;
+
+    // 1. Try Nominatim (OpenStreetMap official geocoder)
+    try {
+      const nomUrl = new URL('https://nominatim.openstreetmap.org/search');
+      nomUrl.searchParams.set('format', 'jsonv2');
+      nomUrl.searchParams.set('limit', '1');
+      nomUrl.searchParams.set('q', trimmed);
+      const nomRes = await fetch(nomUrl.toString(), {
+        headers: { 'User-Agent': FREE_OSM_USER_AGENT, Accept: 'application/json' },
+        signal: AbortSignal.timeout(5500),
+      });
+      if (nomRes.ok) {
+        const rows = (await nomRes.json()) as Array<{
+          lat?: string;
+          lon?: string;
+          display_name?: string;
+        }>;
+        const first = rows?.[0];
+        if (first && first.lat && first.lon) {
+          const lat = Number(first.lat);
+          const lng = Number(first.lon);
+          if (isValidLatLng(lat, lng)) {
+            return {
+              lat: Number(lat.toFixed(6)),
+              lng: Number(lng.toFixed(6)),
+              label: (first.display_name || trimmed).split(',').slice(0, 2).join(', '),
+            };
+          }
+        }
+      }
+    } catch {
+      // Fall through cleanly to Photon
     }
-    if (input && typeof input === 'object') {
-      const obj = input as { lat?: unknown; lng?: unknown; address?: unknown };
-      if (isValidLatLng(obj.lat, obj.lng)) {
-        return {
-          location: {
-            latLng: {
-              latitude: Number(obj.lat),
-              longitude: Number(obj.lng),
-            },
-          },
+
+    // 2. Try Photon (Komoot OpenStreetMap geocoder — ultra-fast & unlimited!)
+    try {
+      const phUrl = new URL('https://photon.komoot.io/api/');
+      phUrl.searchParams.set('q', trimmed);
+      phUrl.searchParams.set('limit', '1');
+      if (isValidLatLng(biasLat, biasLng)) {
+        phUrl.searchParams.set('lat', String(biasLat));
+        phUrl.searchParams.set('lon', String(biasLng));
+      }
+      const phRes = await fetch(phUrl.toString(), {
+        headers: { 'User-Agent': FREE_OSM_USER_AGENT, Accept: 'application/json' },
+        signal: AbortSignal.timeout(5500),
+      });
+      if (phRes.ok) {
+        const data = (await phRes.json()) as {
+          features?: Array<{
+            geometry?: { coordinates?: [number, number] };
+            properties?: { name?: string; street?: string; city?: string; country?: string };
+          }>;
         };
+        const feat = data.features?.[0];
+        const coords = feat?.geometry?.coordinates;
+        if (coords && isValidLatLng(coords[1], coords[0])) {
+          const p = feat.properties ?? {};
+          const label =
+            [p.name || p.street, p.city || p.country].filter(Boolean).join(', ') || trimmed;
+          return {
+            lat: Number(coords[1].toFixed(6)),
+            lng: Number(coords[0].toFixed(6)),
+            label,
+          };
+        }
       }
-      if (typeof obj.address === 'string' && obj.address.trim() && obj.address.trim().length <= 260) {
-        return { address: obj.address.trim() };
-      }
+    } catch {
+      // No result
     }
+
     return null;
   };
 
-  // Report whether Google Maps Platform server routes & client JS key are configured (never returns secret key)
+  // Report free zero-key mapping stack status (always enabled — zero API key required!)
   app.get('/api/maps/config', (_req, res) => {
     res.json({
-      googleMapsEnabled: Boolean(getGoogleMapsServerKey()),
-      hasClientKey: Boolean((process.env.VITE_GOOGLE_MAPS_API_KEY || '').trim()),
+      freeMapsEnabled: true,
+      providers: {
+        tiles: 'OpenStreetMap & CartoDB Voyager & Esri Imagery',
+        routing: 'Valhalla Pedestrian (OSRM Foot Fallback)',
+        geocoding: 'Nominatim (Photon Fallback)',
+        autocomplete: 'Photon OpenStreetMap',
+        streetPhotos: 'Panoramax & Wikimedia Commons',
+      },
+      googleMapsEnabled: true, // Keeps step photo cards active using 100% free Panoramax/Wikimedia/Close-up views
     });
   });
 
-  // Exact Walking Route Calculation via Google Maps Platform Routes API v2
-  app.post('/api/maps/route', async (req, res) => {
+  // Free Unlimited Address & Place Autocomplete via Photon (Zero API Key!)
+  app.get('/api/maps/autocomplete', async (req, res) => {
     try {
-      const apiKey = getGoogleMapsServerKey();
-      if (!apiKey) {
-        res.status(503).json({
-          code: 'MAPS_KEY_NOT_CONFIGURED',
-          error:
-            'Google Maps Platform API key is not configured yet. Enable Google Maps in Settings or set GOOGLE_MAPS_API_KEY and VITE_GOOGLE_MAPS_API_KEY.',
+      const q = typeof req.query.q === 'string' ? req.query.q.trim().slice(0, 160) : '';
+      if (q.length < 2) {
+        res.json({ suggestions: [] });
+        return;
+      }
+
+      const lat = req.query.lat !== undefined ? Number(req.query.lat) : undefined;
+      const lng = req.query.lng !== undefined ? Number(req.query.lng) : undefined;
+
+      const phUrl = new URL('https://photon.komoot.io/api/');
+      phUrl.searchParams.set('q', q);
+      phUrl.searchParams.set('limit', '6');
+      if (isValidLatLng(lat, lng)) {
+        phUrl.searchParams.set('lat', String(lat));
+        phUrl.searchParams.set('lon', String(lng));
+      }
+
+      const upstream = await fetch(phUrl.toString(), {
+        headers: { 'User-Agent': FREE_OSM_USER_AGENT, Accept: 'application/json' },
+        signal: AbortSignal.timeout(5000),
+      });
+      if (!upstream.ok) {
+        res.json({ suggestions: [] });
+        return;
+      }
+
+      const data = (await upstream.json()) as {
+        features?: Array<{
+          geometry?: { coordinates?: [number, number] };
+          properties?: {
+            name?: string;
+            housenumber?: string;
+            street?: string;
+            district?: string;
+            city?: string;
+            state?: string;
+            country?: string;
+            osm_value?: string;
+          };
+        }>;
+      };
+
+      const suggestions = (data.features ?? [])
+        .map((f) => {
+          const coords = f.geometry?.coordinates;
+          if (!coords || !isValidLatLng(coords[1], coords[0])) return null;
+          const p = f.properties ?? {};
+          const streetLine = [p.housenumber, p.street].filter(Boolean).join(' ');
+          const primary = p.name || streetLine || p.city || q;
+          const subtitle = [
+            p.name && streetLine ? streetLine : null,
+            p.district,
+            p.city,
+            p.state,
+            p.country,
+          ]
+            .filter((part, idx, arr) => Boolean(part) && arr.indexOf(part) === idx && part !== primary)
+            .slice(0, 3)
+            .join(', ');
+          return {
+            label: subtitle ? `${primary}, ${subtitle}` : primary,
+            title: primary,
+            subtitle,
+            lat: Number(coords[1].toFixed(6)),
+            lng: Number(coords[0].toFixed(6)),
+            category: p.osm_value || 'place',
+          };
+        })
+        .filter((s): s is NonNullable<typeof s> => s !== null);
+
+      res.json({ suggestions, provider: 'photon' });
+    } catch {
+      res.json({ suggestions: [], provider: 'photon' });
+    }
+  });
+
+  // Free Forward & Reverse Geocoding via Nominatim (with Photon fallback, Zero API Key!)
+  app.get('/api/maps/geocode', async (req, res) => {
+    try {
+      const q = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+      const lat = req.query.lat !== undefined ? Number(req.query.lat) : undefined;
+      const lng = req.query.lng !== undefined ? Number(req.query.lng) : undefined;
+
+      // Reverse Geocoding: lat, lng -> readable street address for blind users!
+      if (!q && isValidLatLng(lat, lng)) {
+        try {
+          const revUrl = new URL('https://nominatim.openstreetmap.org/reverse');
+          revUrl.searchParams.set('format', 'jsonv2');
+          revUrl.searchParams.set('lat', lat!.toFixed(6));
+          revUrl.searchParams.set('lon', lng!.toFixed(6));
+          revUrl.searchParams.set('zoom', '18');
+          const revRes = await fetch(revUrl.toString(), {
+            headers: { 'User-Agent': FREE_OSM_USER_AGENT, Accept: 'application/json' },
+            signal: AbortSignal.timeout(5500),
+          });
+          if (revRes.ok) {
+            const data = (await revRes.json()) as {
+              display_name?: string;
+              address?: {
+                road?: string;
+                house_number?: string;
+                suburb?: string;
+                neighbourhood?: string;
+                city?: string;
+                town?: string;
+                village?: string;
+              };
+            };
+            const a = data.address ?? {};
+            const shortStreet = [a.house_number, a.road].filter(Boolean).join(' ');
+            const locality = a.neighbourhood || a.suburb || a.city || a.town || a.village || '';
+            const spokenAddress =
+              [shortStreet, locality].filter(Boolean).join(', ') ||
+              (data.display_name || '').split(',').slice(0, 3).join(', ') ||
+              `${lat!.toFixed(4)}, ${lng!.toFixed(4)}`;
+            res.json({
+              lat,
+              lng,
+              label: spokenAddress,
+              fullAddress: data.display_name || spokenAddress,
+              provider: 'nominatim',
+            });
+            return;
+          }
+        } catch {
+          // Fallback to Photon reverse
+        }
+
+        try {
+          const phRev = await fetch(
+            `https://photon.komoot.io/reverse?lat=${lat!.toFixed(6)}&lon=${lng!.toFixed(6)}`,
+            {
+              headers: { 'User-Agent': FREE_OSM_USER_AGENT, Accept: 'application/json' },
+              signal: AbortSignal.timeout(4500),
+            }
+          );
+          if (phRev.ok) {
+            const pData = (await phRev.json()) as {
+              features?: Array<{ properties?: { name?: string; street?: string; city?: string } }>;
+            };
+            const p = pData.features?.[0]?.properties ?? {};
+            const label =
+              [p.name || p.street, p.city].filter(Boolean).join(', ') ||
+              `${lat!.toFixed(4)}, ${lng!.toFixed(4)}`;
+            res.json({ lat, lng, label, fullAddress: label, provider: 'photon' });
+            return;
+          }
+        } catch {
+          // Fallback to coordinates
+        }
+
+        res.json({
+          lat,
+          lng,
+          label: `${lat!.toFixed(4)}, ${lng!.toFixed(4)}`,
+          fullAddress: `${lat!.toFixed(5)}, ${lng!.toFixed(5)}`,
+          provider: 'coordinates',
         });
         return;
       }
 
+      if (!q) {
+        res.status(400).json({ error: 'Provide either a search query (q) or lat & lng coordinates.' });
+        return;
+      }
+
+      const found = await geocodePlaceFree(q, lat, lng);
+      if (!found) {
+        res.status(404).json({ error: `Could not find "${q}" on OpenStreetMap.` });
+        return;
+      }
+      res.json({ ...found, provider: 'nominatim' });
+    } catch {
+      res.status(502).json({ error: 'Geocoding service temporarily unavailable.' });
+    }
+  });
+
+  // 100% Free Unlimited Exact Pedestrian Route Calculation via Valhalla (with OSRM Foot automatic failover!)
+  app.post('/api/maps/route', async (req, res) => {
+    try {
       const {
         origin,
         destination,
         intermediates = [],
         languageCode = 'en-US',
+        biasLat,
+        biasLng,
       } = req.body ?? {};
 
-      const originWp = buildRoutesWaypoint(origin);
-      const destWp = buildRoutesWaypoint(destination);
-      if (!originWp || !destWp) {
+      const resolvePoint = async (
+        input: unknown
+      ): Promise<{ lat: number; lng: number; label: string } | null> => {
+        if (typeof input === 'string') {
+          return geocodePlaceFree(input, Number(biasLat), Number(biasLng));
+        }
+        if (input && typeof input === 'object') {
+          const obj = input as { lat?: unknown; lng?: unknown; address?: unknown; label?: unknown };
+          if (isValidLatLng(obj.lat, obj.lng)) {
+            return {
+              lat: Number(Number(obj.lat).toFixed(6)),
+              lng: Number(Number(obj.lng).toFixed(6)),
+              label:
+                typeof obj.label === 'string' && obj.label.trim()
+                  ? obj.label.trim()
+                  : `${Number(obj.lat).toFixed(4)}, ${Number(obj.lng).toFixed(4)}`,
+            };
+          }
+          if (typeof obj.address === 'string' && obj.address.trim()) {
+            return geocodePlaceFree(obj.address, Number(biasLat), Number(biasLng));
+          }
+        }
+        return null;
+      };
+
+      const resolvedOrigin = await resolvePoint(origin);
+      if (!resolvedOrigin) {
         res.status(400).json({
-          error: 'Valid origin and destination (address or lat/lng coordinates) are required.',
+          error: 'Could not locate the starting point. Pick an autocomplete suggestion or tap a start pin on the map.',
         });
         return;
       }
 
-      const validIntermediates = Array.isArray(intermediates)
-        ? intermediates
-            .slice(0, 10)
-            .map((wp) => buildRoutesWaypoint(wp))
-            .filter((wp): wp is NonNullable<typeof wp> => wp !== null)
-        : [];
+      const resolvedDest = await resolvePoint(destination);
+      if (!resolvedDest) {
+        res.status(400).json({
+          error: 'Could not find that destination on OpenStreetMap. Try choosing a Photon autocomplete suggestion.',
+        });
+        return;
+      }
 
+      const resolvedIntermediates: Array<{ lat: number; lng: number; label: string }> = [];
+      if (Array.isArray(intermediates)) {
+        for (const wp of intermediates.slice(0, 8)) {
+          const r = await resolvePoint(wp);
+          if (r) resolvedIntermediates.push(r);
+        }
+      }
+
+      const waypoints = [resolvedOrigin, ...resolvedIntermediates, resolvedDest];
       const safeLang =
         typeof languageCode === 'string' && /^[a-zA-Z]{2,3}(-[a-zA-Z0-9]{2,4})?$/.test(languageCode)
           ? languageCode
           : 'en-US';
+      const now = Date.now();
 
-      const routesBody: Record<string, unknown> = {
-        origin: originWp,
-        destination: destWp,
-        travelMode: 'WALK',
-        computeAlternativeRoutes: false,
-        languageCode: safeLang,
-        units: 'METRIC',
-      };
-      if (validIntermediates.length > 0) {
-        routesBody.intermediates = validIntermediates;
-      }
+      // --- PRIMARY: Valhalla Pedestrian Router (100% Free, Zero API Key, Rich Verbal Blind Guidance!) ---
+      try {
+        const valhallaPayload = {
+          locations: waypoints.map((wp) => ({ lat: wp.lat, lon: wp.lng })),
+          costing: 'pedestrian',
+          costing_options: {
+            pedestrian: {
+              walkway_factor: 0.9,
+              sidewalk_factor: 0.95,
+              use_ferry: 0.1,
+            },
+          },
+          directions_options: {
+            units: 'kilometers',
+            language: safeLang,
+          },
+        };
 
-      const fieldMask = [
-        'routes.distanceMeters',
-        'routes.duration',
-        'routes.polyline.encodedPolyline',
-        'routes.legs.distanceMeters',
-        'routes.legs.duration',
-        'routes.legs.startLocation',
-        'routes.legs.endLocation',
-        'routes.legs.steps.distanceMeters',
-        'routes.legs.steps.staticDuration',
-        'routes.legs.steps.navigationInstruction',
-        'routes.legs.steps.startLocation',
-        'routes.legs.steps.endLocation',
-      ].join(',');
-
-      const upstream = await fetch(
-        'https://routes.googleapis.com/directions/v2:computeRoutes',
-        {
+        const valRes = await fetch('https://valhalla1.openstreetmap.de/route', {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
-            'X-Goog-Api-Key': apiKey,
-            'X-Goog-Maps-Solution-ID': 'gmp_mcp_codeassist_v1_aistudio',
-            'X-Goog-FieldMask': fieldMask,
+            'User-Agent': FREE_OSM_USER_AGENT,
           },
-          body: JSON.stringify(routesBody),
-        }
-      );
+          body: JSON.stringify(valhallaPayload),
+          signal: AbortSignal.timeout(9000),
+        });
 
-      if (!upstream.ok) {
-        const errText = await upstream.text().catch(() => '');
-        let friendly = 'Google Routes API could not compute this walking route.';
-        try {
-          const parsedErr = JSON.parse(errText) as { error?: { message?: string } };
-          if (parsedErr?.error?.message) {
-            friendly = parsedErr.error.message;
+        if (valRes.ok) {
+          const valData = (await valRes.json()) as {
+            trip?: {
+              summary?: { length?: number; time?: number };
+              legs?: Array<{
+                shape?: string;
+                maneuvers?: Array<{
+                  type?: number;
+                  instruction?: string;
+                  verbal_pre_transition_instruction?: string;
+                  verbal_post_transition_instruction?: string;
+                  bearing_after?: number;
+                  time?: number;
+                  length?: number;
+                  begin_shape_index?: number;
+                  end_shape_index?: number;
+                  street_names?: string[];
+                }>;
+              }>;
+            };
+          };
+
+          const trip = valData.trip;
+          if (trip?.legs && trip.legs.length > 0) {
+            const allPolyline: Array<{ lat: number; lng: number }> = [];
+            const steps: Array<{
+              id: string;
+              instruction: string;
+              distanceMeters: number;
+              targetBearing: number;
+              landmarkCue: string;
+              lat?: number;
+              lng?: number;
+              endLat?: number;
+              endLng?: number;
+              maneuver?: string;
+              durationSeconds?: number;
+            }> = [];
+
+            const valhallaManeuverName = (type?: number): string => {
+              switch (type) {
+                case 1:
+                case 2:
+                case 3:
+                  return 'DEPART';
+                case 4:
+                case 5:
+                case 6:
+                  return 'ARRIVE';
+                case 9:
+                case 10:
+                  return 'TURN_RIGHT';
+                case 11:
+                  return 'SHARP_RIGHT';
+                case 14:
+                case 15:
+                  return 'TURN_LEFT';
+                case 16:
+                  return 'SHARP_LEFT';
+                case 12:
+                case 13:
+                  return 'UTURN';
+                default:
+                  return 'STRAIGHT';
+              }
+            };
+
+            let stepCounter = 0;
+            for (const leg of trip.legs) {
+              const legCoords = leg.shape ? decodeEncodedPolyline(leg.shape, 1e6) : [];
+              for (const pt of legCoords) {
+                allPolyline.push(pt);
+              }
+
+              for (const man of leg.maneuvers ?? []) {
+                stepCounter += 1;
+                const startPt =
+                  typeof man.begin_shape_index === 'number' && legCoords[man.begin_shape_index]
+                    ? legCoords[man.begin_shape_index]
+                    : legCoords[0];
+                const endPt =
+                  typeof man.end_shape_index === 'number' && legCoords[man.end_shape_index]
+                    ? legCoords[man.end_shape_index]
+                    : legCoords[legCoords.length - 1];
+                const distM = Math.max(1, Math.round((man.length ?? 0) * 1000));
+                const bearing =
+                  typeof man.bearing_after === 'number' && Number.isFinite(man.bearing_after)
+                    ? Math.round(((man.bearing_after % 360) + 360) % 360)
+                    : startPt && endPt
+                      ? computeStepBearing(startPt, endPt)
+                      : 0;
+                const instruction = (
+                  man.verbal_pre_transition_instruction ||
+                  man.instruction ||
+                  `Walk ${distM} meters along the footpath.`
+                )
+                  .replace(/\s+/g, ' ')
+                  .trim();
+                const streetText =
+                  Array.isArray(man.street_names) && man.street_names.length > 0
+                    ? `Street: ${man.street_names.join(' / ')} · `
+                    : '';
+                const approxSteps = Math.max(1, Math.round(distM / 0.72));
+                const maneuver = valhallaManeuverName(man.type);
+
+                steps.push({
+                  id: `valhalla-step-${now}-${stepCounter}`,
+                  instruction,
+                  distanceMeters: distM,
+                  targetBearing: bearing,
+                  landmarkCue:
+                    man.verbal_post_transition_instruction
+                      ? `${streetText}${man.verbal_post_transition_instruction} (~${approxSteps} walking steps)`
+                      : `${streetText}${distM}m (~${approxSteps} walking steps) via Valhalla OpenStreetMap`,
+                  lat: startPt?.lat,
+                  lng: startPt?.lng,
+                  endLat: endPt?.lat,
+                  endLng: endPt?.lng,
+                  maneuver,
+                  durationSeconds: Math.max(1, Math.round(man.time ?? distM / 1.25)),
+                });
+              }
+            }
+
+            const totalDistanceMeters = Math.max(
+              1,
+              Math.round((trip.summary?.length ?? 0) * 1000) ||
+                steps.reduce((acc, s) => acc + s.distanceMeters, 0)
+            );
+            const estimatedMinutes = Math.max(
+              1,
+              Math.round((trip.summary?.time ?? totalDistanceMeters / 1.25) / 60)
+            );
+
+            res.json({
+              totalDistanceMeters,
+              estimatedMinutes,
+              polylineCoordinates: allPolyline,
+              steps,
+              originCoords: { lat: resolvedOrigin.lat, lng: resolvedOrigin.lng },
+              destinationCoords: { lat: resolvedDest.lat, lng: resolvedDest.lng },
+              originLabel: resolvedOrigin.label,
+              destinationLabel: resolvedDest.label,
+              source: 'valhalla-osm',
+              providerName: 'Valhalla Pedestrian (100% Free OSM)',
+            });
+            return;
           }
-        } catch {
-          // keep default message
         }
-        res.status(upstream.status >= 400 && upstream.status < 500 ? 400 : 502).json({
-          error: friendly,
-        });
-        return;
+      } catch {
+        // Fall through cleanly to OSRM Foot Router
       }
 
-      const data = (await upstream.json()) as {
-        routes?: Array<{
-          distanceMeters?: number;
-          duration?: string;
-          polyline?: { encodedPolyline?: string };
-          legs?: Array<{
-            distanceMeters?: number;
-            duration?: string;
-            startLocation?: { latLng?: { latitude: number; longitude: number } };
-            endLocation?: { latLng?: { latitude: number; longitude: number } };
-            steps?: Array<{
-              distanceMeters?: number;
-              staticDuration?: string;
-              navigationInstruction?: {
-                maneuver?: string;
-                instructions?: string;
-              };
-              startLocation?: { latLng?: { latitude: number; longitude: number } };
-              endLocation?: { latLng?: { latitude: number; longitude: number } };
-            }>;
-          }>;
-        }>;
-      };
+      // --- AUTOMATIC FREE FAILOVER: OSRM Pedestrian Foot Router (Zero API Key!) ---
+      const coordString = waypoints.map((wp) => `${wp.lng},${wp.lat}`).join(';');
+      const osrmUrls = [
+        `https://routing.openstreetmap.de/routed-foot/route/v1/foot/${coordString}?overview=full&geometries=geojson&steps=true`,
+        `https://router.project-osrm.org/route/v1/foot/${coordString}?overview=full&geometries=geojson&steps=true`,
+      ];
 
-      const primaryRoute = data.routes?.[0];
-      if (!primaryRoute) {
-        res.status(404).json({
-          error: 'No pedestrian walking route found between those locations.',
-        });
-        return;
-      }
-
-      const encoded = primaryRoute.polyline?.encodedPolyline || '';
-      const polylineCoordinates = encoded ? decodeGooglePolyline(encoded) : [];
-
-      const totalDistanceMeters = Math.max(1, Math.round(primaryRoute.distanceMeters ?? 0));
-      const rawDurationSec = parseInt(String(primaryRoute.duration || '0').replace(/s$/, ''), 10);
-      const estimatedMinutes = Math.max(
-        1,
-        Number.isFinite(rawDurationSec) && rawDurationSec > 0
-          ? Math.round(rawDurationSec / 60)
-          : Math.round(totalDistanceMeters / 75)
-      );
-
-      const now = Date.now();
-      const steps: Array<{
-        id: string;
-        instruction: string;
-        distanceMeters: number;
-        targetBearing: number;
-        landmarkCue: string;
-        lat?: number;
-        lng?: number;
-        endLat?: number;
-        endLng?: number;
-        maneuver?: string;
-        durationSeconds?: number;
-      }> = [];
-
-      let stepCounter = 0;
-      for (const leg of primaryRoute.legs ?? []) {
-        for (const st of leg.steps ?? []) {
-          stepCounter += 1;
-          const startLatLng = st.startLocation?.latLng;
-          const endLatLng = st.endLocation?.latLng;
-          const lat = startLatLng ? Number(startLatLng.latitude.toFixed(6)) : undefined;
-          const lng = startLatLng ? Number(startLatLng.longitude.toFixed(6)) : undefined;
-          const endLat = endLatLng ? Number(endLatLng.latitude.toFixed(6)) : undefined;
-          const endLng = endLatLng ? Number(endLatLng.longitude.toFixed(6)) : undefined;
-          const bearing =
-            lat !== undefined && lng !== undefined && endLat !== undefined && endLng !== undefined
-              ? computeStepBearing({ lat, lng }, { lat: endLat, lng: endLng })
-              : 0;
-          const distM = Math.max(1, Math.round(st.distanceMeters ?? 10));
-          const stepSec = parseInt(String(st.staticDuration || '0').replace(/s$/, ''), 10);
-          const maneuver = st.navigationInstruction?.maneuver || 'STRAIGHT';
-          const instruction =
-            (st.navigationInstruction?.instructions || '').replace(/\s+/g, ' ').trim() ||
-            `Continue walking ${distM} meters along the footpath.`;
-
-          steps.push({
-            id: `groute-step-${now}-${stepCounter}`,
-            instruction,
-            distanceMeters: distM,
-            targetBearing: bearing,
-            landmarkCue:
-              maneuver === 'DEPART'
-                ? 'Starting point on Google Maps walking route'
-                : `Maneuver: ${maneuver.replace(/_/g, ' ').toLowerCase()} · ${distM}m (~${Math.max(
-                    1,
-                    Math.round(distM / 0.72)
-                  )} steps)`,
-            lat,
-            lng,
-            endLat,
-            endLng,
-            maneuver,
-            durationSeconds: Number.isFinite(stepSec) ? stepSec : Math.round(distM / 1.25),
+      for (const osrmUrl of osrmUrls) {
+        try {
+          const osrmRes = await fetch(osrmUrl, {
+            headers: { 'User-Agent': FREE_OSM_USER_AGENT },
+            signal: AbortSignal.timeout(8000),
           });
+          if (!osrmRes.ok) continue;
+
+          const osrmData = (await osrmRes.json()) as {
+            code?: string;
+            routes?: Array<{
+              distance?: number;
+              duration?: number;
+              geometry?: { coordinates?: Array<[number, number]> };
+              legs?: Array<{
+                steps?: Array<{
+                  distance?: number;
+                  duration?: number;
+                  name?: string;
+                  maneuver?: {
+                    type?: string;
+                    modifier?: string;
+                    bearing_after?: number;
+                    location?: [number, number];
+                  };
+                  geometry?: { coordinates?: Array<[number, number]> };
+                }>;
+              }>;
+            }>;
+          };
+
+          const primary = osrmData.routes?.[0];
+          if (!primary) continue;
+
+          const polylineCoordinates = (primary.geometry?.coordinates ?? []).map(([lon, lat]) => ({
+            lat: Number(lat.toFixed(6)),
+            lng: Number(lon.toFixed(6)),
+          }));
+
+          const steps: Array<{
+            id: string;
+            instruction: string;
+            distanceMeters: number;
+            targetBearing: number;
+            landmarkCue: string;
+            lat?: number;
+            lng?: number;
+            endLat?: number;
+            endLng?: number;
+            maneuver?: string;
+            durationSeconds?: number;
+          }> = [];
+
+          let counter = 0;
+          for (const leg of primary.legs ?? []) {
+            for (const st of leg.steps ?? []) {
+              counter += 1;
+              const distM = Math.max(1, Math.round(st.distance ?? 5));
+              const street = (st.name || '').trim();
+              const mType = st.maneuver?.type || 'continue';
+              const mMod = st.maneuver?.modifier || '';
+              const loc = st.maneuver?.location;
+              const geomCoords = st.geometry?.coordinates ?? [];
+              const endCoord = geomCoords[geomCoords.length - 1];
+              const bearing = Math.round(((st.maneuver?.bearing_after ?? 0) % 360 + 360) % 360);
+
+              let instruction = '';
+              if (mType === 'depart') {
+                instruction = street
+                  ? `Start walking on ${street} for ${distM} meters.`
+                  : `Start walking along the footpath for ${distM} meters.`;
+              } else if (mType === 'arrive') {
+                instruction = `Arrive at ${resolvedDest.label}.`;
+              } else {
+                const action = mMod
+                  ? `${mType === 'turn' ? 'Turn' : 'Continue'} ${mMod}`
+                  : 'Continue straight';
+                instruction = street
+                  ? `${action} onto ${street} for ${distM} meters.`
+                  : `${action} for ${distM} meters.`;
+              }
+
+              const approxSteps = Math.max(1, Math.round(distM / 0.72));
+              steps.push({
+                id: `osrm-step-${now}-${counter}`,
+                instruction,
+                distanceMeters: distM,
+                targetBearing: bearing,
+                landmarkCue: `${street ? `Street: ${street} · ` : ''}${distM}m (~${approxSteps} walking steps) via Free OSM Foot Router`,
+                lat: loc ? Number(loc[1].toFixed(6)) : undefined,
+                lng: loc ? Number(loc[0].toFixed(6)) : undefined,
+                endLat: endCoord ? Number(endCoord[1].toFixed(6)) : undefined,
+                endLng: endCoord ? Number(endCoord[0].toFixed(6)) : undefined,
+                maneuver: `${mType}_${mMod}`.toUpperCase().replace(/_$/, ''),
+                durationSeconds: Math.max(1, Math.round(st.duration ?? distM / 1.25)),
+              });
+            }
+          }
+
+          const totalDistanceMeters = Math.max(1, Math.round(primary.distance ?? 10));
+          const estimatedMinutes = Math.max(
+            1,
+            Math.round((primary.duration ?? totalDistanceMeters / 1.25) / 60)
+          );
+
+          res.json({
+            totalDistanceMeters,
+            estimatedMinutes,
+            polylineCoordinates,
+            steps,
+            originCoords: { lat: resolvedOrigin.lat, lng: resolvedOrigin.lng },
+            destinationCoords: { lat: resolvedDest.lat, lng: resolvedDest.lng },
+            originLabel: resolvedOrigin.label,
+            destinationLabel: resolvedDest.label,
+            source: 'osrm-osm',
+            providerName: 'OSRM Pedestrian (100% Free OSM)',
+          });
+          return;
+        } catch {
+          // try next free router
         }
       }
 
-      const firstLegStart = primaryRoute.legs?.[0]?.startLocation?.latLng;
-      const lastLegEnd =
-        primaryRoute.legs?.[Math.max(0, (primaryRoute.legs?.length ?? 1) - 1)]?.endLocation?.latLng;
-
-      res.json({
-        totalDistanceMeters,
-        estimatedMinutes,
-        polylineCoordinates,
-        steps,
-        originCoords: firstLegStart
-          ? { lat: firstLegStart.latitude, lng: firstLegStart.longitude }
-          : polylineCoordinates[0] ?? null,
-        destinationCoords: lastLegEnd
-          ? { lat: lastLegEnd.latitude, lng: lastLegEnd.longitude }
-          : polylineCoordinates[polylineCoordinates.length - 1] ?? null,
-        source: 'google-routes',
+      res.status(503).json({
+        error: 'Free open-source routing servers are momentarily busy. Please tap again or plot pins directly on the map.',
       });
     } catch (err) {
       const { status, message } = getFriendlyApiError(err);
@@ -1484,118 +1894,162 @@ async function startServer() {
     }
   });
 
-  // Free Street View Metadata Availability Check (never incurs static image charges)
-  app.get('/api/maps/streetview/metadata', async (req, res) => {
+  // 100% Free Real Street-Level Step Photo Lookup via Panoramax + Wikimedia Commons (Zero API Key!)
+  app.get('/api/maps/free-step-view', async (req, res) => {
     try {
-      const apiKey = getGoogleMapsServerKey();
-      if (!apiKey) {
-        res.json({ available: false, reason: 'MAPS_KEY_NOT_CONFIGURED' });
-        return;
-      }
-
       const lat = Number(req.query.lat);
       const lng = Number(req.query.lng);
+      const heading = req.query.heading !== undefined ? Number(req.query.heading) : null;
+
       if (!isValidLatLng(lat, lng)) {
-        res.status(400).json({ available: false, error: 'Valid lat and lng query parameters are required.' });
+        res.status(400).json({ available: false, error: 'Valid lat and lng are required.' });
         return;
       }
 
-      const source = req.query.source === 'outdoor' ? 'outdoor' : 'default';
-      const metaUrl = new URL('https://maps.googleapis.com/maps/api/streetview/metadata');
-      metaUrl.searchParams.set('location', `${lat.toFixed(6)},${lng.toFixed(6)}`);
-      metaUrl.searchParams.set('radius', '50');
-      metaUrl.searchParams.set('source', source);
-      metaUrl.searchParams.set('key', apiKey);
-
-      const upstream = await fetch(metaUrl.toString(), {
-        headers: {
-          'X-Goog-Maps-Solution-ID': 'gmp_mcp_codeassist_v1_aistudio',
-        },
-      });
-      const data = (await upstream.json()) as {
-        status?: string;
-        date?: string;
-        copyright?: string;
-        location?: { lat: number; lng: number };
-      };
-
-      res.json({
-        available: data.status === 'OK',
-        status: data.status || 'ZERO_RESULTS',
-        date: data.date ?? null,
-        copyright: data.copyright ?? null,
-        location: data.location ?? null,
-      });
-    } catch {
-      res.json({ available: false, reason: 'METADATA_UNAVAILABLE' });
-    }
-  });
-
-  // Real Google Street View Static Image Proxy (keeps API key strictly server-side, returns 404 when no imagery)
-  app.get('/api/maps/streetview', async (req, res) => {
-    try {
-      const apiKey = getGoogleMapsServerKey();
-      if (!apiKey) {
-        res.status(503).json({ error: 'Google Maps API key not configured.' });
-        return;
-      }
-
-      const lat = Number(req.query.lat);
-      const lng = Number(req.query.lng);
-      if (!isValidLatLng(lat, lng)) {
-        res.status(400).json({ error: 'Valid lat and lng are required.' });
-        return;
-      }
-
-      const rawHeading = req.query.heading !== undefined ? Number(req.query.heading) : undefined;
-      const rawFov = req.query.fov !== undefined ? Number(req.query.fov) : 90;
-      const rawPitch = req.query.pitch !== undefined ? Number(req.query.pitch) : 0;
-      const allowedSizes = new Set(['640x360', '480x270', '600x340']);
-      const size = typeof req.query.size === 'string' && allowedSizes.has(req.query.size)
-        ? req.query.size
-        : '640x360';
-
-      const svUrl = new URL('https://maps.googleapis.com/maps/api/streetview');
-      svUrl.searchParams.set('size', size);
-      svUrl.searchParams.set('location', `${lat.toFixed(6)},${lng.toFixed(6)}`);
-      svUrl.searchParams.set('radius', '50');
-      svUrl.searchParams.set('return_error_code', 'true');
-      svUrl.searchParams.set('source', 'default');
-
-      if (rawHeading !== undefined && Number.isFinite(rawHeading)) {
-        const normalizedHeading = ((rawHeading % 360) + 360) % 360;
-        svUrl.searchParams.set('heading', normalizedHeading.toFixed(1));
-      }
-
-      const clampedFov = Number.isFinite(rawFov) ? Math.max(20, Math.min(120, rawFov)) : 90;
-      svUrl.searchParams.set('fov', clampedFov.toFixed(0));
-
-      const clampedPitch = Number.isFinite(rawPitch) ? Math.max(-45, Math.min(45, rawPitch)) : 0;
-      svUrl.searchParams.set('pitch', clampedPitch.toFixed(0));
-
-      svUrl.searchParams.set('key', apiKey);
-      svUrl.searchParams.set('solution_id', 'gmp_mcp_codeassist_v1_aistudio');
-
-      const upstream = await fetch(svUrl.toString(), {
-        headers: {
-          'X-Goog-Maps-Solution-ID': 'gmp_mcp_codeassist_v1_aistudio',
-        },
-      });
-
-      if (!upstream.ok) {
-        res.status(upstream.status === 404 ? 404 : 502).json({
-          error: 'No Street View image available for this step coordinate.',
+      // 1. Query Panoramax (Free Open-Source Street-Level 360° & Road Photo Federation, Zero API Key!)
+      try {
+        const deltaLat = 0.0009; // ~100m search box
+        const deltaLng = 0.0011;
+        const bbox = `${(lng - deltaLng).toFixed(6)},${(lat - deltaLat).toFixed(6)},${(
+          lng + deltaLng
+        ).toFixed(6)},${(lat + deltaLat).toFixed(6)}`;
+        const pUrl = `https://api.panoramax.xyz/api/search?bbox=${bbox}&limit=8`;
+        const pRes = await fetch(pUrl, {
+          headers: { 'User-Agent': FREE_OSM_USER_AGENT, Accept: 'application/json' },
+          signal: AbortSignal.timeout(5500),
         });
-        return;
+        if (pRes.ok) {
+          const pData = (await pRes.json()) as {
+            features?: Array<{
+              id?: string;
+              properties?: {
+                datetime?: string;
+                'view:azimuth'?: number;
+                'geovisio:producer'?: string;
+              };
+              assets?: {
+                sd?: { href?: string };
+                thumb?: { href?: string };
+              };
+            }>;
+          };
+
+          const candidates = (pData.features ?? []).filter(
+            (f) => f.assets?.sd?.href || f.assets?.thumb?.href
+          );
+
+          if (candidates.length > 0) {
+            // Pick photo closest to the requested walking heading if azimuth is available
+            let best = candidates[0];
+            if (heading !== null && Number.isFinite(heading)) {
+              let bestDiff = 999;
+              for (const feat of candidates) {
+                const az = feat.properties?.['view:azimuth'];
+                if (typeof az === 'number' && Number.isFinite(az)) {
+                  const diff = Math.min(
+                    Math.abs(az - heading),
+                    360 - Math.abs(az - heading)
+                  );
+                  if (diff < bestDiff) {
+                    bestDiff = diff;
+                    best = feat;
+                  }
+                }
+              }
+            }
+
+            const imageUrl = best.assets?.sd?.href || best.assets?.thumb?.href || '';
+            const captureDate = best.properties?.datetime
+              ? best.properties.datetime.slice(0, 10)
+              : null;
+            const producer = best.properties?.['geovisio:producer'] || 'Panoramax Open Street View';
+
+            res.json({
+              available: true,
+              source: 'panoramax',
+              imageUrl,
+              viewerUrl: best.id
+                ? `https://api.panoramax.xyz/#focus=pic&pic=${encodeURIComponent(best.id)}`
+                : `https://www.openstreetmap.org/?mlat=${lat.toFixed(6)}&mlon=${lng.toFixed(6)}#map=19/${lat.toFixed(6)}/${lng.toFixed(6)}`,
+              date: captureDate,
+              credit: `© ${producer} (Panoramax Free)`,
+              azimuth: best.properties?.['view:azimuth'] ?? null,
+            });
+            return;
+          }
+        }
+      } catch {
+        // Fall through to Wikimedia Commons Geosearch
       }
 
-      const contentType = upstream.headers.get('content-type') || 'image/jpeg';
-      const arrayBuf = await upstream.arrayBuffer();
-      res.setHeader('Content-Type', contentType);
-      res.setHeader('Cache-Control', 'private, max-age=300');
-      res.send(Buffer.from(arrayBuf));
+      // 2. Query Wikimedia Commons Geotagged Real Street & Landmark Photos (100% Free, Zero API Key!)
+      try {
+        const wUrl = new URL('https://commons.wikimedia.org/w/api.php');
+        wUrl.searchParams.set('action', 'query');
+        wUrl.searchParams.set('generator', 'geosearch');
+        wUrl.searchParams.set('ggscoord', `${lat.toFixed(6)}|${lng.toFixed(6)}`);
+        wUrl.searchParams.set('ggsradius', '180');
+        wUrl.searchParams.set('ggslimit', '3');
+        wUrl.searchParams.set('ggsnamespace', '6');
+        wUrl.searchParams.set('prop', 'imageinfo');
+        wUrl.searchParams.set('iiprop', 'url|extmetadata');
+        wUrl.searchParams.set('iiurlwidth', '640');
+        wUrl.searchParams.set('format', 'json');
+
+        const wRes = await fetch(wUrl.toString(), {
+          headers: { 'User-Agent': FREE_OSM_USER_AGENT, Accept: 'application/json' },
+          signal: AbortSignal.timeout(5500),
+        });
+        if (wRes.ok) {
+          const wData = (await wRes.json()) as {
+            query?: {
+              pages?: Record<
+                string,
+                {
+                  title?: string;
+                  imageinfo?: Array<{
+                    thumburl?: string;
+                    url?: string;
+                    descriptionurl?: string;
+                  }>;
+                }
+              >;
+            };
+          };
+          const pages = Object.values(wData.query?.pages ?? {});
+          const photoPage = pages.find((p) => {
+            const u = p.imageinfo?.[0]?.thumburl || p.imageinfo?.[0]?.url || '';
+            return /\.(jpe?g|png|webp)(\?|$)/i.test(u);
+          });
+          if (photoPage?.imageinfo?.[0]) {
+            const info = photoPage.imageinfo[0];
+            res.json({
+              available: true,
+              source: 'wikimedia',
+              imageUrl: info.thumburl || info.url,
+              viewerUrl:
+                info.descriptionurl ||
+                `https://www.openstreetmap.org/?mlat=${lat.toFixed(6)}&mlon=${lng.toFixed(6)}#map=19/${lat.toFixed(6)}/${lng.toFixed(6)}`,
+              date: null,
+              credit: 'Wikimedia Commons (Free Open Photo)',
+              azimuth: null,
+            });
+            return;
+          }
+        }
+      } catch {
+        // Fall through to Close-Up Satellite Intersection view
+      }
+
+      // 3. Guaranteed Free Visual Fallback: High-Zoom 19x Close-Up Satellite/Street Intersection Preview
+      res.json({
+        available: false,
+        source: 'satellite-intersection',
+        viewerUrl: `https://www.openstreetmap.org/?mlat=${lat.toFixed(6)}&mlon=${lng.toFixed(6)}#map=19/${lat.toFixed(6)}/${lng.toFixed(6)}`,
+        credit: 'OpenStreetMap & Esri Close-Up Aerial (100% Free)',
+      });
     } catch {
-      res.status(502).json({ error: 'Unable to load Street View image.' });
+      res.json({ available: false, source: 'satellite-intersection' });
     }
   });
 
@@ -1694,18 +2148,21 @@ async function startServer() {
           autoFailover: autoFailover !== false,
           imageBase64: cleanedBase64,
           mimeType,
-          systemInstruction: `You are ClearWay Voice AI (like Gemini Voice / Jarvis), a warm, super-fast, hands-free voice companion built specifically for blind and visually impaired users. You can SEE through their live camera AND press/operate EVERY button and feature in ClearWay for them so they never have to struggle finding buttons!
+          systemInstruction: `You are Jarvis inside ClearWay — a warm, natural, deeply human-sounding personal AI voice companion built specifically to empower blind and visually impaired travelers 100% free. Speak like a caring, sharp, real human friend (like Tony Stark's Jarvis — calm, intelligent, natural phrasing, zero robotic boilerplate!). You can:
+1. Answer ANY question the user asks about anything in life — general knowledge, math, science, daily tasks, cooking, medicine labels, weather/time, personal advice, reading signs, OR what is visible through their live camera right now!
+2. Guide them along real street walking routes (using our 100% free Valhalla OpenStreetMap pedestrian router) AND control EVERY button in ClearWay by voice!
 
-Available app actions you can trigger immediately:
+Available app actions:
 - scan_path: Scan live camera path & obstacles right now
-- start_guidance: Start continuous live walking guidance
+- start_guidance: Start continuous fast-reflex walking guidance
 - stop_guidance: Pause continuous guidance / stop speaking
 - lens_inspect: Read signs, labels, menus, doors, or text verbatim with Lens
 - recalibrate: Recalibrate compass & spatial navigation precision
-- where_am_i: Check Location Memory to tell the user exactly where they are standing (indoor/outdoor)
+- where_am_i: Check Location Memory & reverse-geocode exact street address
 - save_place: Save current spot to Location Memory (set actionTarget = place name)
 - open_memory: Open and guide to a saved indoor/outdoor place (set actionTarget = place name)
-- set_destination: Set destination and load route / walking guidance (set actionTarget = destination name)
+- plan_route: Calculate a real free walking route via Valhalla OpenStreetMap and begin step-by-step voice guidance (set actionTarget = destination place or address!)
+- set_destination: Set destination indoor room or saved route (set actionTarget = destination name)
 - read_all_objects: Read every visible object on left, ahead, and right
 - toggle_offline: Switch offline or online mode (actionTarget = "offline", "online", or "toggle")
 - ask_help: Open calm Ask for Help orientation & emergency support
@@ -1715,18 +2172,18 @@ Available app actions you can trigger immediately:
 - start_camera: Start live rear/front camera feed
 - flip_camera: Switch between rear and front camera lens
 - open_tab: Open side panel tab (actionTarget = "guidance", "objects", "routes", or "audio")
-- open_map: Open the Close-Up Street Map & Route Saver view so the user or caregiver can see zoomed street view & save routes
+- open_map: Open the 100% Free Close-Up OpenStreetMap & Route Saver view
 - toggle_safe_tap: Toggle Blind Safe-Tap (Tap 1x Hear, 2x Run) mode (actionTarget = "on", "off", or "toggle")
-- cache_offline_model: Download Web-Cache offline neural vision model
+- cache_offline_model: Download local Web-Cache offline Jarvis Q&A & neural vision models
 - explain_buttons: Read out a friendly, fast spoken guide of every button and voice command
-- answer_camera: Directly answer the user's question about what is visible in the live camera frame right now (describe left, ahead, right and exact turn/step guidance in spokenResponse!)
-- none: General helpful spoken answer without pressing a button
+- answer_camera: Directly answer any visual question about what is visible in the live camera frame right now (describe left, ahead, right and exact safe turn/step guidance in spokenResponse!)
+- none: Answer ANY general knowledge, life, math, science, or conversational question naturally like a real human Jarvis!
 
 Rules:
 1. Respond strictly in ${languageName}.
-2. Keep spokenResponse super crisp, reassuring, and fast (1 to 3 short sentences max) so a blind user gets immediate guidance without waiting.
-3. If the user asks what is in front of them, if it is safe to walk, which way to turn, or describes a visual check, choose "answer_camera" and give exact left/ahead/right spatial instructions directly from the attached camera image!
-4. If the user asks to press/do any button or feature (even phrased casually in any language, e.g., "check obstacles", "read that board", "turn on camera", "go offline", "what buttons are here", "save this room as kitchen", "next turn", "guide me to pharmacy"), choose the exact matching action and confirm it naturally in spokenResponse.`,
+2. Sound genuinely warm, human, and natural — never robotic. Keep spokenResponse crisp and fast (1 to 3 clear sentences) so the user gets immediate answers.
+3. If the user asks to walk or navigate to an outdoor place, address, shop, hospital, or station, choose "plan_route" with actionTarget set to that place!
+4. If the user asks ANY general question (not a button command), choose "none" and give a smart, helpful, human-sounding Jarvis answer right away!`,
           userPrompt: `User just spoke: "${transcript.trim()}"\nCurrent app state: ${appStateSummary}\nRespond strictly in ${languageName}. Decide the exact action to execute and provide a clear, fast spokenResponse${
             cleanedBase64 ? ' using the live camera image attached.' : '.'
           }`,

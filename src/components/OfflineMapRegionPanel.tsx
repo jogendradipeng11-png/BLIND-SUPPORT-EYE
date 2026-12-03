@@ -30,6 +30,7 @@ interface OfflineMapRegionPanelProps {
   languageCode?: string;
   gpsLatitude: number | null;
   gpsLongitude: number | null;
+  liveStreetAddress?: string | null;
   compassHeading: number | null;
   activeRoute: SavedRoute | null;
   downloadedRegions: OfflineMapRegion[];
@@ -56,6 +57,7 @@ export function OfflineMapRegionPanel({
   languageCode,
   gpsLatitude,
   gpsLongitude,
+  liveStreetAddress,
   compassHeading,
   activeRoute,
   downloadedRegions,
@@ -160,6 +162,7 @@ export function OfflineMapRegionPanel({
         centerLng={targetLng}
         gpsLatitude={gpsLatitude}
         gpsLongitude={gpsLongitude}
+        liveStreetAddress={liveStreetAddress}
         compassHeading={compassHeading}
         activeRoute={activeRoute}
         offlineMode={offlineMode}

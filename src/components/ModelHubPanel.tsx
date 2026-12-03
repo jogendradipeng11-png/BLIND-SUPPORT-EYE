@@ -1,9 +1,11 @@
 import { useMemo, useState } from 'react';
 import {
+  Brain,
   CheckCircle2,
   Cpu,
   Download,
   HardDrive,
+  Loader2,
   RefreshCw,
   ShieldCheck,
   Trash2,
@@ -16,6 +18,11 @@ import {
   type ModelProvider,
 } from '../lib/modelRegistry';
 import type { WebCachedModelStatus } from '../lib/localWebCacheModels';
+import {
+  LOCAL_BROWSER_LLM_CATALOG,
+  type CachedLocalLlmRecord,
+  type LocalLlmTier,
+} from '../lib/localBrowserLlm';
 import type { AudioSettings, LocalVisionModelId, ModelRuntimeStatus } from '../types/navigation';
 
 interface ModelHubPanelProps {
@@ -28,6 +35,13 @@ interface ModelHubPanelProps {
   onCacheWebModel: (modelId: 'local-coco-ssd-lite' | 'local-coco-ssd-mobilenet') => void;
   onClearWebModelCache: () => void;
   onRefreshModelStatus: () => void;
+  // Browser-Cached Local LLMs (Small, Medium & Large Support)
+  cachedLocalLlms: CachedLocalLlmRecord[];
+  activeLocalLlmId: string | null;
+  downloadingLlmId: string | null;
+  llmDownloadProgress: { percent: number; text: string } | null;
+  onDownloadLocalLlm: (llmId: string) => void;
+  onClearLocalLlmCache: () => void;
 }
 
 const PROVIDER_TABS: Array<{ id: 'all' | ModelProvider; label: string }> = [
@@ -37,6 +51,13 @@ const PROVIDER_TABS: Array<{ id: 'all' | ModelProvider; label: string }> = [
   { id: 'xai', label: 'xAI Grok (8)' },
   { id: 'groq', label: 'Groq (13)' },
   { id: 'nvidia', label: 'NVIDIA NIM (32)' },
+];
+
+const LLM_TIER_TABS: Array<{ id: 'all' | LocalLlmTier; label: string }> = [
+  { id: 'all', label: 'All LLMs (6)' },
+  { id: 'small', label: 'Small · Fast' },
+  { id: 'medium', label: 'Medium' },
+  { id: 'large', label: 'Large · Deep' },
 ];
 
 export function ModelHubPanel({
@@ -49,9 +70,16 @@ export function ModelHubPanel({
   onCacheWebModel,
   onClearWebModelCache,
   onRefreshModelStatus,
+  cachedLocalLlms,
+  activeLocalLlmId,
+  downloadingLlmId,
+  llmDownloadProgress,
+  onDownloadLocalLlm,
+  onClearLocalLlmCache,
 }: ModelHubPanelProps) {
   const [providerFilter, setProviderFilter] = useState<'all' | ModelProvider>('all');
   const [visionOnly, setVisionOnly] = useState(false);
+  const [llmTierFilter, setLlmTierFilter] = useState<'all' | LocalLlmTier>('all');
 
   const filteredModels = useMemo(() => {
     return MODEL_CATALOG.filter((m) => {
@@ -60,6 +88,12 @@ export function ModelHubPanel({
       return true;
     });
   }, [providerFilter, visionOnly]);
+
+  const filteredLocalLlms = useMemo(() => {
+    return LOCAL_BROWSER_LLM_CATALOG.filter((m) =>
+      llmTierFilter === 'all' ? true : m.tier === llmTierFilter
+    );
+  }, [llmTierFilter]);
 
   const liteCached = webCachedModels.find((m) => m.modelId === 'local-coco-ssd-lite');
   const fullCached = webCachedModels.find((m) => m.modelId === 'local-coco-ssd-mobilenet');
@@ -82,7 +116,7 @@ export function ModelHubPanel({
               </p>
             </div>
             <p className="mt-0.5 text-[11px] text-stone-600 dark:text-stone-400">
-              Rotates automatically across Gemini, Groq, xAI Grok, NVIDIA NIM, and Web-Cached Offline Models if any model reaches quota.
+              Rotates automatically across Gemini, Groq, xAI Grok, NVIDIA NIM, and Web-Cached Offline Models if any model reaches quota or slows down.
             </p>
           </div>
           <button
@@ -167,13 +201,159 @@ export function ModelHubPanel({
         )}
       </div>
 
-      {/* Web-Cache Offline Neural Model Downloader */}
+      {/* Browser-Cached Local LLMs (Small, Medium & Large Support — 100% Free Offline Chat & Guidance!) */}
+      <div className="rounded-xl border border-stone-200 bg-stone-50 p-3.5 dark:border-white/10 dark:bg-[#090B0E] space-y-2.5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-1.5">
+            <Brain className="h-4 w-4 text-amber-500 dark:text-amber-400 shrink-0" aria-hidden="true" />
+            <p className="font-display text-xs font-bold text-stone-950 dark:text-stone-50">
+              Browser-Cached Local LLMs (Small · Medium · Large)
+            </p>
+          </div>
+          {cachedLocalLlms.length > 0 && (
+            <button
+              type="button"
+              onClick={onClearLocalLlmCache}
+              className="inline-flex min-h-[30px] items-center gap-1 rounded-lg border border-stone-300 px-2 text-[11px] font-semibold text-stone-600 hover:bg-stone-200 dark:border-white/15 dark:text-stone-400 dark:hover:bg-white/10 cursor-pointer"
+            >
+              <Trash2 className="h-3 w-3" aria-hidden="true" />
+              <span>Clear LLMs</span>
+            </button>
+          )}
+        </div>
+
+        <p className="text-[11px] leading-relaxed text-stone-600 dark:text-stone-400">
+          Instant Offline Jarvis Brain (&lt;15ms) is always active. Download any Small (low-RAM phone) or Large (deep reasoning) LLM into your browser cache once for full offline Jarvis answers without internet.
+        </p>
+
+        {/* Small / Medium / Large Tier Filter */}
+        <div className="flex flex-wrap gap-1.5" role="group" aria-label="Filter local LLMs by size">
+          {LLM_TIER_TABS.map((t) => (
+            <button
+              key={t.id}
+              type="button"
+              onClick={() => setLlmTierFilter(t.id)}
+              aria-pressed={llmTierFilter === t.id}
+              className={`min-h-[32px] rounded-lg px-2.5 text-[11px] font-bold transition-colors cursor-pointer ${
+                llmTierFilter === t.id
+                  ? 'bg-amber-400 text-stone-950'
+                  : 'bg-white border border-stone-300 text-stone-700 hover:bg-stone-100 dark:border-white/15 dark:bg-white/[0.04] dark:text-stone-300 dark:hover:bg-white/10'
+              }`}
+            >
+              {t.label}
+            </button>
+          ))}
+        </div>
+
+        {/* Download Progress Bar when downloading/loading a Local LLM */}
+        {llmDownloadProgress && (
+          <div className="space-y-1.5 rounded-lg border border-amber-400/40 bg-amber-400/10 p-2.5">
+            <div className="flex items-center justify-between gap-2 font-mono text-[11px] text-amber-900 dark:text-amber-200">
+              <span className="truncate">{llmDownloadProgress.text}</span>
+              <span className="shrink-0 font-bold">{llmDownloadProgress.percent}%</span>
+            </div>
+            <div className="h-1.5 w-full overflow-hidden rounded-full bg-stone-300 dark:bg-white/10">
+              <div
+                className="h-full bg-amber-500 transition-all duration-300"
+                style={{ width: `${Math.max(4, llmDownloadProgress.percent)}%` }}
+              />
+            </div>
+          </div>
+        )}
+
+        {/* Local LLM Cards */}
+        <div className="space-y-2">
+          {filteredLocalLlms.map((llm) => {
+            const cachedRec = cachedLocalLlms.find((r) => r.id === llm.id);
+            const isActive = activeLocalLlmId === llm.id;
+            const isBusy = downloadingLlmId === llm.id;
+
+            return (
+              <div
+                key={llm.id}
+                className={`flex flex-wrap items-center justify-between gap-2.5 rounded-xl border p-3 transition-colors ${
+                  isActive
+                    ? 'border-emerald-500/60 bg-emerald-500/10'
+                    : cachedRec
+                      ? 'border-amber-400/40 bg-white dark:bg-white/[0.04]'
+                      : 'border-stone-200 bg-white dark:border-white/10 dark:bg-white/[0.02]'
+                }`}
+              >
+                <div className="min-w-0 flex-1 space-y-0.5">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <p className="font-display text-xs font-bold text-stone-950 dark:text-stone-50">
+                      {llm.label}
+                    </p>
+                    <span className="rounded bg-stone-200 px-1.5 py-0.5 font-mono text-[10px] font-bold text-stone-700 dark:bg-white/10 dark:text-amber-300">
+                      {llm.tierLabel}
+                    </span>
+                    <span className="font-mono text-[10px] text-stone-500 dark:text-stone-400">
+                      {llm.sizeLabel}
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-stone-600 dark:text-stone-400 leading-snug">
+                    {llm.description}
+                  </p>
+                  <p className="font-mono text-[10px] text-stone-500 dark:text-stone-400">
+                    {llm.ramNote}
+                    {cachedRec ? ` · Cached (${cachedRec.deviceUsed.toUpperCase()})` : ''}
+                  </p>
+                </div>
+
+                <button
+                  type="button"
+                  disabled={Boolean(downloadingLlmId)}
+                  onClick={() => onDownloadLocalLlm(llm.id)}
+                  aria-label={`${
+                    isActive
+                      ? `${llm.label} active`
+                      : cachedRec
+                        ? `Load cached ${llm.label}`
+                        : `Download and cache ${llm.label} (${llm.sizeLabel}) for offline use`
+                  }`}
+                  className={`inline-flex min-h-[38px] shrink-0 items-center gap-1.5 rounded-xl px-3 text-[11px] font-bold transition-colors cursor-pointer disabled:opacity-55 ${
+                    isActive
+                      ? 'bg-emerald-600 text-white'
+                      : cachedRec
+                        ? 'bg-amber-400 text-stone-950 hover:bg-amber-300'
+                        : 'border border-stone-300 bg-stone-50 text-stone-900 hover:bg-stone-200 dark:border-white/15 dark:bg-white/[0.06] dark:text-stone-100 dark:hover:bg-white/15'
+                  }`}
+                >
+                  {isBusy ? (
+                    <>
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                      <span>Caching...</span>
+                    </>
+                  ) : isActive ? (
+                    <>
+                      <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>Active</span>
+                    </>
+                  ) : cachedRec ? (
+                    <>
+                      <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>Load Offline</span>
+                    </>
+                  ) : (
+                    <>
+                      <Download className="h-3.5 w-3.5 text-amber-500" aria-hidden="true" />
+                      <span>Cache ({llm.sizeLabel})</span>
+                    </>
+                  )}
+                </button>
+              </div>
+            );
+          })}
+        </div>
+      </div>
+
+      {/* Web-Cache Offline Neural Camera Vision Model Downloader */}
       <div className="rounded-xl border border-stone-200 bg-stone-50 p-3.5 dark:border-white/10 dark:bg-[#090B0E] space-y-2.5">
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-1.5">
             <HardDrive className="h-4 w-4 text-emerald-600 dark:text-emerald-400" aria-hidden="true" />
             <p className="font-display text-xs font-bold text-stone-950 dark:text-stone-50">
-              Web-Cache Offline AI Models (Works Without Internet)
+              Web-Cache Offline Camera Vision Models
             </p>
           </div>
           {webCachedModels.length > 0 && (
@@ -183,13 +363,13 @@ export function ModelHubPanel({
               className="inline-flex min-h-[30px] items-center gap-1 rounded-lg border border-stone-300 px-2 text-[11px] font-semibold text-stone-600 hover:bg-stone-200 dark:border-white/15 dark:text-stone-400 dark:hover:bg-white/10 cursor-pointer"
             >
               <Trash2 className="h-3 w-3" aria-hidden="true" />
-              <span>Clear Cache</span>
+              <span>Clear Vision</span>
             </button>
           )}
         </div>
 
         <p className="text-[11px] text-stone-600 dark:text-stone-400">
-          Save real 80-object neural detectors into your browser Web Cache once so ClearWay recognizes people, chairs, cars, signs, and doors 100% offline.
+          Save real 80-object neural detectors into your browser Web Cache once so ClearWay recognizes people, chairs, cars, signs, and doors 100% offline in &lt;50ms.
         </p>
 
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
@@ -206,7 +386,7 @@ export function ModelHubPanel({
             <div className="min-w-0">
               <p className="font-display text-xs font-bold truncate">COCO-SSD Lite (~12 MB)</p>
               <p className="text-[11px] text-stone-600 dark:text-stone-400">
-                {liteCached ? `Cached (${liteCached.sizeNote})` : 'Tap to save in Web Cache'}
+                {liteCached ? `Cached (${liteCached.sizeNote})` : 'Fastest reflex detector'}
               </p>
             </div>
             {liteCached ? (
@@ -247,7 +427,7 @@ export function ModelHubPanel({
         )}
       </div>
 
-      {/* Primary Mode Quick Selector: Auto vs Specific Model */}
+      {/* Primary Mode Quick Selector: Auto vs Specific Cloud/Local Model */}
       <div className="flex flex-wrap items-center justify-between gap-2">
         <button
           type="button"

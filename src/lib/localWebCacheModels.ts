@@ -409,3 +409,101 @@ export async function analyzeFrameWithLocalModel(
     return cvBaseline;
   }
 }
+
+/**
+ * Ultra-fast (< 50ms) On-Device Blind Safety Reflex Guard.
+ * NEVER waits on network or downloads weights — runs instant Sobel/motion looming check
+ * plus already-loaded COCO-SSD detector (if in RAM) so imminent hazards warn the user immediately!
+ */
+export async function runInstantReflexCheck(
+  canvas: HTMLCanvasElement,
+  options: {
+    destination: string;
+    activeRoute: SavedRoute | null;
+    activeStepIndex: number;
+    headingDegrees: number;
+  }
+): Promise<{
+  isImmediateDanger: boolean;
+  shortWarning: string;
+  hazardZone: SpatialZone;
+  safestDirection: SafestPathDirection;
+}> {
+  const cv = analyzeFrameOffline(canvas, {
+    destination: options.destination,
+    activeRoute: options.activeRoute,
+    activeStepIndex: options.activeStepIndex,
+    headingDegrees: options.headingDegrees,
+    localModel: 'local-motion-hazard',
+  });
+
+  // Check if a neural detector is ALREADY warm in browser RAM (zero download wait!)
+  const warmDetector = loadedDetectors.lite_mobilenet_v2 ?? loadedDetectors.mobilenet_v2 ?? null;
+  if (warmDetector) {
+    try {
+      const preds = await warmDetector.detect(canvas, 6, 0.42);
+      const width = canvas.width || 512;
+      const height = canvas.height || 288;
+      let closeCenter: { name: string; dist: number } | null = null;
+      let leftBusy = false;
+      let rightBusy = false;
+
+      for (const p of preds) {
+        const [x, , bw, bh] = p.bbox;
+        const zone = bboxToZone(x + bw / 2, width);
+        const dist = estimateDistanceMeters(bh, height);
+        if (zone === 'left' && dist <= 2.4) leftBusy = true;
+        if (zone === 'right' && dist <= 2.4) rightBusy = true;
+        if (zone === 'center' && dist <= 1.85 && (!closeCenter || dist < closeCenter.dist)) {
+          closeCenter = { name: p.class, dist };
+        }
+      }
+
+      if (closeCenter) {
+        const dodge: SafestPathDirection = !leftBusy
+          ? 'turn_left'
+          : !rightBusy
+            ? 'turn_right'
+            : 'stop';
+        const dodgeWords =
+          dodge === 'turn_left'
+            ? 'step left'
+            : dodge === 'turn_right'
+              ? 'step right'
+              : 'stop now';
+        return {
+          isImmediateDanger: true,
+          shortWarning: `Watch out! ${closeCenter.name} right ahead — ${dodgeWords}!`,
+          hazardZone: 'center',
+          safestDirection: dodge,
+        };
+      }
+    } catch {
+      // Ignore reflex neural error and use CV result below
+    }
+  }
+
+  if (cv.urgencyLevel === 'danger') {
+    const primary = cv.obstacles.find((o) => o.severity === 'high') ?? cv.obstacles[0];
+    const dodgeWords =
+      cv.safestPathDirection === 'turn_left' || cv.safestPathDirection === 'slight_left'
+        ? 'step left'
+        : cv.safestPathDirection === 'turn_right' || cv.safestPathDirection === 'slight_right'
+          ? 'step right'
+          : 'pause now';
+    return {
+      isImmediateDanger: true,
+      shortWarning: `Caution! Close obstacle ahead — ${dodgeWords}!`,
+      hazardZone: primary?.zone ?? 'center',
+      safestDirection: cv.safestPathDirection,
+    };
+  }
+
+  return {
+    isImmediateDanger: false,
+    shortWarning: '',
+    hazardZone: 'center',
+    safestDirection: cv.safestPathDirection,
+  };
+}
+
