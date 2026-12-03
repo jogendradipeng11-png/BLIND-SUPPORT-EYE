@@ -13,10 +13,14 @@ export interface LiveJarvisStartOptions {
   gpsLatitude?: number | null;
   gpsLongitude?: number | null;
   headingDegrees?: number | null;
+  savedPlaces?: string[];
+  activeRouteSummary?: string | null;
+  latestSceneSummary?: string | null;
   getVideoFrameBase64?: () => string | null;
   onStatusChange?: (status: LiveJarvisStatus, detail?: string) => void;
   onUserTranscript?: (text: string) => void;
   onJarvisTranscript?: (text: string, turnComplete?: boolean) => void;
+  onUserInterrupted?: () => void;
   onFatalError?: (message: string) => void;
 }
 
@@ -98,6 +102,9 @@ export class GeminiLiveJarvisClient {
   private status: LiveJarvisStatus = 'idle';
   private userTranscriptAcc = '';
   private jarvisTranscriptAcc = '';
+  private speechStreakFrames = 0;
+  private suppressStaleTurnAudio = false;
+  private suppressReleaseTimer: number | null = null;
   private options: LiveJarvisStartOptions | null = null;
 
   public isActive(): boolean {
@@ -132,7 +139,33 @@ export class GeminiLiveJarvisClient {
     }
   }
 
+  private clearSuppressTimer() {
+    if (this.suppressReleaseTimer !== null) {
+      window.clearTimeout(this.suppressReleaseTimer);
+      this.suppressReleaseTimer = null;
+    }
+  }
+
+  /**
+   * Immediately cuts Jarvis audio at 0ms when the user begins speaking over Jarvis,
+   * and discards any trailing in-flight audio packets from the interrupted old turn
+   * until Gemini begins its fresh reply to the user's new input.
+   */
+  private triggerLocalBargeIn() {
+    this.stopPlaybackNow();
+    this.jarvisTranscriptAcc = '';
+    this.suppressStaleTurnAudio = true;
+    this.clearSuppressTimer();
+    // Safety release in case server doesn't emit an explicit interrupted frame for very brief sounds
+    this.suppressReleaseTimer = window.setTimeout(() => {
+      this.suppressStaleTurnAudio = false;
+      this.suppressReleaseTimer = null;
+    }, 1500);
+    this.options?.onUserInterrupted?.();
+  }
+
   private schedulePcm24kAudio(base64Pcm: string) {
+    if (this.suppressStaleTurnAudio) return;
     if (!this.outputCtx) return;
     if (this.outputCtx.state === 'suspended') {
       void this.outputCtx.resume();
@@ -191,6 +224,9 @@ export class GeminiLiveJarvisClient {
     this.isReady = false;
     this.userTranscriptAcc = '';
     this.jarvisTranscriptAcc = '';
+    this.speechStreakFrames = 0;
+    this.suppressStaleTurnAudio = false;
+    this.clearSuppressTimer();
     this.setStatus('connecting', 'Connecting to real-time Jarvis voice...');
 
     if (typeof window === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
@@ -254,6 +290,9 @@ export class GeminiLiveJarvisClient {
               gpsLatitude: options.gpsLatitude ?? null,
               gpsLongitude: options.gpsLongitude ?? null,
               headingDegrees: options.headingDegrees ?? null,
+              savedPlaces: options.savedPlaces ?? [],
+              activeRouteSummary: options.activeRouteSummary ?? null,
+              latestSceneSummary: options.latestSceneSummary ?? null,
             })
           );
         };
@@ -280,25 +319,39 @@ export class GeminiLiveJarvisClient {
             }
 
             if (msg.type === 'interrupted') {
-              // Instant 0ms real-time barge-in interruption!
+              // Server confirmed barge-in! Stop playback immediately & accept the upcoming fresh reply.
+              this.suppressStaleTurnAudio = false;
+              this.clearSuppressTimer();
               this.stopPlaybackNow();
               this.jarvisTranscriptAcc = '';
+              this.options?.onUserInterrupted?.();
               return;
             }
 
             if (msg.type === 'inputTranscript' && msg.text) {
+              // User is actively speaking! Immediately silence any ongoing Jarvis audio & listen carefully.
+              if (this.status === 'speaking' || this.activeSources.size > 0) {
+                this.triggerLocalBargeIn();
+              }
               this.userTranscriptAcc = `${this.userTranscriptAcc}${msg.text}`.trim();
               this.options?.onUserTranscript?.(this.userTranscriptAcc);
               return;
             }
 
             if (msg.type === 'outputTranscript' && msg.text) {
+              // New model response has started after user finished speaking -> ensure audio plays cleanly
+              if (this.suppressStaleTurnAudio && this.userTranscriptAcc.length > 0) {
+                this.suppressStaleTurnAudio = false;
+                this.clearSuppressTimer();
+              }
               this.jarvisTranscriptAcc = `${this.jarvisTranscriptAcc}${msg.text}`.trim();
               this.options?.onJarvisTranscript?.(this.jarvisTranscriptAcc, false);
               return;
             }
 
             if (msg.type === 'turnComplete') {
+              this.suppressStaleTurnAudio = false;
+              this.clearSuppressTimer();
               if (this.jarvisTranscriptAcc) {
                 this.options?.onJarvisTranscript?.(this.jarvisTranscriptAcc, true);
               }
@@ -356,6 +409,28 @@ export class GeminiLiveJarvisClient {
       this.scriptProcessor.onaudioprocess = (ev) => {
         if (!this.isReadyConnected()) return;
         const inputData = ev.inputBuffer.getChannelData(0);
+
+        // Instant 0ms local barge-in detector over hardware echo-cancelled mic:
+        // If user starts speaking while Jarvis is talking, cut Jarvis playback immediately & listen carefully!
+        if (this.status === 'speaking' || this.activeSources.size > 0) {
+          let sumSq = 0;
+          for (let i = 0; i < inputData.length; i++) {
+            sumSq += inputData[i] * inputData[i];
+          }
+          const rms = Math.sqrt(sumSq / Math.max(1, inputData.length));
+          if (rms > 0.048) {
+            this.speechStreakFrames += 1;
+            if (this.speechStreakFrames >= 2) {
+              this.speechStreakFrames = 0;
+              this.triggerLocalBargeIn();
+            }
+          } else {
+            this.speechStreakFrames = Math.max(0, this.speechStreakFrames - 1);
+          }
+        } else {
+          this.speechStreakFrames = 0;
+        }
+
         const base64Pcm = float32ToPcm16kBase64(inputData, nativeRate);
         try {
           this.ws?.send(JSON.stringify({ type: 'audio', data: base64Pcm }));
@@ -402,6 +477,9 @@ export class GeminiLiveJarvisClient {
 
   public stop() {
     this.isReady = false;
+    this.suppressStaleTurnAudio = false;
+    this.speechStreakFrames = 0;
+    this.clearSuppressTimer();
     if (this.videoTimer !== null) {
       window.clearInterval(this.videoTimer);
       this.videoTimer = null;

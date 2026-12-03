@@ -3384,6 +3384,12 @@ export default function App() {
     setLiveJarvisReply('');
     lastLiveActionTextRef.current = '';
 
+    const activeRouteNow = savedRoutes.find((r) => r.id === activeRouteId) ?? null;
+    const activeStepNow = activeRouteNow?.steps[activeStepIndex] ?? null;
+    const activeRouteSummary = activeRouteNow
+      ? `${activeRouteNow.name} (${activeRouteNow.totalDistanceText}), step ${activeStepIndex + 1}/${activeRouteNow.steps.length}: ${activeStepNow?.instruction || ''}`
+      : null;
+
     void geminiLiveJarvis
       .start({
         language: activeLanguage.name,
@@ -3392,6 +3398,11 @@ export default function App() {
         gpsLatitude: calibration.gpsLatitude,
         gpsLongitude: calibration.gpsLongitude,
         headingDegrees: calibration.compassHeading ?? calibration.referenceBearing,
+        savedPlaces: memories.slice(0, 10).map((m) => `${m.name} (${m.environment})`),
+        activeRouteSummary,
+        latestSceneSummary: analysis
+          ? `${analysis.urgentAlert}. ${analysis.sceneSummary}`
+          : null,
         getVideoFrameBase64: () => captureCurrentFrame(true)?.dataUrl ?? null,
         onStatusChange: (status) => {
           setLiveJarvisStatus(status);
@@ -3401,7 +3412,7 @@ export default function App() {
             isAssistantSpeakingRef.current = false;
             setIsListening(true);
             setIsAssistantSpeaking(false);
-            setLastAiActionLabel('Live Human Jarvis · Watching Camera');
+            setLastAiActionLabel('Live Human Jarvis · Listening Carefully');
           } else if (status === 'speaking') {
             liveJarvisActiveRef.current = true;
             isAssistantSpeakingRef.current = true;
@@ -3414,6 +3425,13 @@ export default function App() {
             setIsListening(false);
             setIsAssistantSpeaking(false);
           }
+        },
+        onUserInterrupted: () => {
+          audioEngine.triggerHaptic(28, audioSettings.hapticFeedback);
+          setLiveJarvisReply('');
+          setIsAssistantSpeaking(false);
+          isAssistantSpeakingRef.current = false;
+          setLastAiActionLabel('Stopped · Listening carefully to you');
         },
         onUserTranscript: (spokenText) => {
           setTranscriptPreview(spokenText);
@@ -3479,7 +3497,11 @@ export default function App() {
       });
   }, [
     activeLanguage.name,
+    activeRouteId,
+    activeStepIndex,
+    analysis,
     appendLog,
+    audioSettings.hapticFeedback,
     audioSettings.spatialEarcons,
     calibration.compassHeading,
     calibration.gpsLatitude,
@@ -3491,7 +3513,9 @@ export default function App() {
     destination,
     facingMode,
     handleRecalibrate,
+    memories,
     offlineMode,
+    savedRoutes,
     speakMessage,
     startLiveCamera,
   ]);

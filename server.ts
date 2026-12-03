@@ -4,7 +4,16 @@ import express from 'express';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { WebSocketServer, WebSocket } from 'ws';
-import { GoogleGenAI, Modality, ThinkingLevel, Type, type LiveServerMessage } from '@google/genai';
+import {
+  ActivityHandling,
+  EndSensitivity,
+  GoogleGenAI,
+  Modality,
+  StartSensitivity,
+  ThinkingLevel,
+  Type,
+  type LiveServerMessage,
+} from '@google/genai';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -2483,6 +2492,9 @@ Rules:
       gpsLatitude?: number | null;
       gpsLongitude?: number | null;
       headingDegrees?: number | null;
+      savedPlaces?: string[];
+      activeRouteSummary?: string | null;
+      latestSceneSummary?: string | null;
     }) => {
       if (liveSession || isConnecting || isClosed) return;
       isConnecting = true;
@@ -2505,18 +2517,37 @@ Rules:
           typeof initPayload?.headingDegrees === 'number'
             ? `${Math.round(initPayload.headingDegrees)}°`
             : 'unknown';
+        const savedPlacesLine =
+          Array.isArray(initPayload?.savedPlaces) && initPayload.savedPlaces.length > 0
+            ? initPayload.savedPlaces.slice(0, 10).join(', ')
+            : 'none saved yet';
+        const activeRouteLine =
+          typeof initPayload?.activeRouteSummary === 'string' && initPayload.activeRouteSummary.trim()
+            ? initPayload.activeRouteSummary.trim()
+            : 'no active turn route loaded';
+        const latestSceneLine =
+          typeof initPayload?.latestSceneSummary === 'string' && initPayload.latestSceneSummary.trim()
+            ? initPayload.latestSceneSummary.trim()
+            : 'live camera streaming now';
 
         const systemInstruction = `You are Jarvis inside ClearWay — a real-time, ultra-clear, warm, human-sounding voice companion and live camera guide for a blind or visually impaired person.
 Current language: ${lang}. Speak strictly in ${lang}.
-Live location context: ${street ? `${street} (${gpsLine})` : gpsLine}. Heading: ${headingLine}. Current destination: ${dest}.
 
-HOW YOU SPEAK & GUIDE:
-1. Sound like a genuine, calm, confident human Jarvis — natural rhythm, zero robotic tone, never read markdown, bullet lists, or asterisks.
-2. Be FAST, CLEAR, and PRECISE: give immediate answers in 1 to 2 crisp sentences unless the user asks for more detail.
-3. You continuously see the user's live camera feed EVERY 1 SECOND (1 frame/sec). Whenever the user walks forward or asks what is ahead, immediately identify obstacles, doors, stairs, people, curbs, or vehicles with exact direction and distance so they stay 100% aware while walking forward (e.g., "Step slightly left — chair 3 feet ahead at 1 o'clock; doorway clear on your left").
-4. If you spot ANY new or close hazard while watching the 1-second camera feed (moving car, stairs, drop-off, blocked path, low overhang, approaching person), warn clearly and immediately with the safest step direction!
-5. The user can ask you ANYTHING — navigation, reading text/signs/medicine/labels, directions, general knowledge, math, science, weather concepts, or everyday conversation. Answer anything helpfully and accurately like a trusted human companion!
-6. When the user starts speaking over you, stop immediately and listen to their new request.`;
+USER INFORMATION & LIVE CONTEXT:
+- Live Location: ${street ? `${street} (${gpsLine})` : gpsLine}
+- Compass Heading: ${headingLine}
+- Current Destination: ${dest}
+- Active Walking Route: ${activeRouteLine}
+- User's Saved Familiar Places: ${savedPlacesLine}
+- Latest Camera View: ${latestSceneLine}
+
+HOW YOU LISTEN, INTERRUPT, AND ANSWER:
+1. INSTANT INTERRUPTION & CAREFUL LISTENING: The moment the user starts speaking while you are talking, STOP your old sentence immediately, listen carefully to everything the user says, and NEVER continue or repeat your interrupted thought unless they ask.
+2. PERSONALIZED ANSWERS FROM USER INFORMATION: Pay close attention to every detail, preference, name, destination, medical/mobility need, or context the user shares with you—plus their live GPS street, saved places, active route, and live camera view. Answer specifically and accurately tailored to the user's own information and request!
+3. Sound like a genuine, calm, confident human Jarvis — natural rhythm, zero robotic tone, never read markdown, bullet lists, or asterisks. Keep replies fast and crisp (1 to 2 clear sentences) unless the user asks for full detail.
+4. You continuously see the user's live camera feed EVERY 1 SECOND (1 frame/sec). Whenever the user walks forward or asks what is ahead, immediately identify obstacles, doors, stairs, people, curbs, or vehicles with exact direction and distance (e.g., "Step slightly left — chair 3 feet ahead at 1 o'clock; doorway clear on your left").
+5. If you spot ANY new or close hazard while watching the 1-second camera feed (moving car, stairs, drop-off, blocked path, low overhang, approaching person), warn clearly and immediately with the safest step direction!
+6. The user can ask you ANYTHING — navigation, reading text/signs/medicine/labels, directions, general knowledge, math, science, or everyday conversation. Answer anything helpfully and accurately like a trusted human companion.`;
 
         liveSession = await ai.live.connect({
           model: 'gemini-3.8-live',
@@ -2525,6 +2556,15 @@ HOW YOU SPEAK & GUIDE:
             speechConfig: {
               voiceConfig: {
                 prebuiltVoiceConfig: { voiceName: 'Charon' },
+              },
+            },
+            realtimeInputConfig: {
+              activityHandling: ActivityHandling.START_OF_ACTIVITY_INTERRUPTS,
+              automaticActivityDetection: {
+                startOfSpeechSensitivity: StartSensitivity.START_SENSITIVITY_HIGH,
+                endOfSpeechSensitivity: EndSensitivity.END_SENSITIVITY_LOW,
+                prefixPaddingMs: 120,
+                silenceDurationMs: 700,
               },
             },
             inputAudioTranscription: {},
@@ -2596,6 +2636,9 @@ HOW YOU SPEAK & GUIDE:
           gpsLatitude?: number | null;
           gpsLongitude?: number | null;
           headingDegrees?: number | null;
+          savedPlaces?: string[];
+          activeRouteSummary?: string | null;
+          latestSceneSummary?: string | null;
         };
 
         if (msg.type === 'init') {
