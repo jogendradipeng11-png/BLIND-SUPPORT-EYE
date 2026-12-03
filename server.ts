@@ -340,6 +340,7 @@ async function generateStructuredWithMultiProviderFailover(options: {
   mimeType?: string;
   geminiSchema: Record<string, unknown>;
   jsonKeysHint: string;
+  maxOutputTokens?: number;
 }): Promise<{ data: Record<string, unknown>; modelUsed: string; providerUsed: CloudProvider }> {
   const requireVision = Boolean(options.imageBase64);
   const candidates = buildFailoverCandidateList(
@@ -384,6 +385,7 @@ async function generateStructuredWithMultiProviderFailover(options: {
             systemInstruction: options.systemInstruction,
             responseMimeType: 'application/json',
             responseSchema: options.geminiSchema,
+            ...(options.maxOutputTokens ? { maxOutputTokens: options.maxOutputTokens } : {}),
             thinkingConfig: { thinkingLevel: getThinkingLevelForModel(candidate.id) },
           },
         });
@@ -818,6 +820,7 @@ async function startServer() {
         destination = '',
         headingDegrees = null,
         recalibrated = false,
+        fastScan = false,
         model: requestedModel,
         language: requestedLanguage,
         savedPlacesSummary = [],
@@ -833,27 +836,56 @@ async function startServer() {
       const autoFailover = req.body?.autoFailover !== false;
 
       const memoryContext =
-        Array.isArray(savedPlacesSummary) && savedPlacesSummary.length > 0
+        !fastScan && Array.isArray(savedPlacesSummary) && savedPlacesSummary.length > 0
           ? `User previously recorded indoor/outdoor places (check if this live camera frame matches any of them): ${JSON.stringify(
               savedPlacesSummary.slice(0, 12)
             )}.`
           : '';
 
       const contextLines = [
-        `Respond in natural, clear ${languageName} (write all user-facing spoken alerts, object names, directional turns, and descriptions in ${languageName}).`,
+        `Respond strictly in natural, clear ${languageName}.`,
         destination
-          ? `Active spoken destination: "${destination}". Identify any visible signs, doors, rooms, crossings, or paths leading toward it.`
-          : 'No specific destination set yet; focus on safest continuous forward walking path indoors or outdoors.',
+          ? `Destination: "${destination}".`
+          : 'Focus on safest forward walking path indoors or outdoors.',
         headingDegrees !== null && headingDegrees !== undefined
-          ? `User compass heading: ${Math.round(Number(headingDegrees))} degrees.`
-          : 'Compass heading unavailable.',
-        recalibrated
-          ? 'The user just double-tapped to recalibrate navigation precision. Give extra-precise alignment and ground-plane feedback.'
+          ? `Heading: ${Math.round(Number(headingDegrees))}°.`
           : '',
+        recalibrated ? 'User just recalibrated compass — give exact alignment feedback.' : '',
         memoryContext,
       ]
         .filter(Boolean)
         .join(' ');
+
+      const systemInstruction = fastScan
+        ? `You are ClearWay Jarvis running in LIVE 1-SECOND CAMERA WALKING WATCH for a blind person. Speak strictly in ${languageName}. Be ULTRA-FAST and concise: urgentAlert MUST be 4 to 10 words naming the immediate obstacle or clear path + exact walk-forward action (e.g., "Clear ahead, walk forward", "Chair 4 feet ahead — step slightly left", "Stairs down ahead — pause now", "Person approaching at 1 o'clock — keep left"). Report at most 3 nearest obstacles and 4 key visible objects. Never invent objects not visible.`
+        : `You are ClearWay Jarvis, a calm, intelligent, attentive personal mobility AI companion for blind and visually impaired people, working seamlessly both indoors (rooms, furniture, doorways, stairs) and outdoors (sidewalks, crosswalks, bollards, traffic). Speak EVERY user-facing text field strictly in ${languageName}. Always give crystal-clear spatial object recognition ("On your left is..., ahead is..., on your right is...") and direct actionable turn instructions ("Turn left here", "Step slightly right", "Walk 3 steps straight"). Keep urgentAlert crisp and fast for immediate on-the-go adjustments. Never invent objects not visible in the frame.`;
+
+      const userPrompt = fastScan
+        ? `1-second live walking check: ${contextLines} Immediately identify what is directly ahead, left, and right, and give a crisp 4-to-10-word walk-forward urgentAlert.`
+        : `Analyze this first-person camera view for a blind traveler (works both indoors inside home/buildings and outdoors on streets). ${contextLines} Perform complete object recognition: name what is on the left, straight ahead, and on the right; give unmistakable turn-by-turn directions (turn left, turn right, walk straight, pause) with step counts and clock-face positions; and report every visible object and obstacle.`;
+
+      const FAST_WALK_SCHEMA = {
+        type: Type.OBJECT,
+        properties: {
+          urgentAlert: { type: Type.STRING },
+          urgencyLevel: { type: Type.STRING, enum: ['clear', 'caution', 'danger'] },
+          safestPathDirection: {
+            type: Type.STRING,
+            enum: ['straight', 'slight_left', 'slight_right', 'turn_left', 'turn_right', 'stop'],
+          },
+          topObstacleName: { type: Type.STRING },
+          topObstacleZone: { type: Type.STRING, enum: ['left', 'center', 'right'] },
+          distanceMeters: { type: Type.NUMBER },
+        },
+        required: [
+          'urgentAlert',
+          'urgencyLevel',
+          'safestPathDirection',
+          'topObstacleName',
+          'topObstacleZone',
+          'distanceMeters',
+        ],
+      };
 
       const { data: parsed, modelUsed, providerUsed } =
         await generateStructuredWithMultiProviderFailover({
@@ -861,12 +893,81 @@ async function startServer() {
           autoFailover,
           imageBase64: cleanedBase64,
           mimeType,
-          systemInstruction: `You are ClearWay Jarvis, a calm, intelligent, attentive personal mobility AI companion for blind and visually impaired people, working seamlessly both indoors (rooms, furniture, doorways, stairs) and outdoors (sidewalks, crosswalks, bollards, traffic). Speak EVERY user-facing text field strictly in ${languageName}. Always give crystal-clear spatial object recognition ("On your left is..., ahead is..., on your right is...") and direct actionable turn instructions ("Turn left here", "Step slightly right", "Walk 3 steps straight"). Keep urgentAlert crisp and fast for immediate on-the-go adjustments. Never invent objects not visible in the frame.`,
-          userPrompt: `Analyze this first-person camera view for a blind traveler (works both indoors inside home/buildings and outdoors on streets). ${contextLines} Perform complete object recognition: name what is on the left, straight ahead, and on the right; give unmistakable turn-by-turn directions (turn left, turn right, walk straight, pause) with step counts and clock-face positions; and report every visible object and obstacle.`,
-          geminiSchema: VISION_ANALYSIS_SCHEMA,
-          jsonKeysHint:
-            'urgentAlert, urgencyLevel ("clear"|"caution"|"danger"), safestPathDirection ("straight"|"slight_left"|"slight_right"|"turn_left"|"turn_right"|"stop"), directionalTurnCue, safestPathInstruction, sceneSummary, destinationProgress, environmentType ("indoor"|"outdoor"), matchedMemoryName, lightingCondition ("bright"|"moderate"|"dim"), obstacles (array of {id,name,clockPosition,distanceMeters,distanceSteps,zone,heightLevel,severity,avoidanceTip}), visibleObjects (array of {name,clockPosition,distanceText,zone,heightLevel,spatialNote})',
+          systemInstruction,
+          userPrompt,
+          geminiSchema: fastScan ? FAST_WALK_SCHEMA : VISION_ANALYSIS_SCHEMA,
+          maxOutputTokens: fastScan ? 140 : undefined,
+          jsonKeysHint: fastScan
+            ? 'urgentAlert, urgencyLevel ("clear"|"caution"|"danger"), safestPathDirection ("straight"|"slight_left"|"slight_right"|"turn_left"|"turn_right"|"stop"), topObstacleName, topObstacleZone ("left"|"center"|"right"), distanceMeters'
+            : 'urgentAlert, urgencyLevel ("clear"|"caution"|"danger"), safestPathDirection ("straight"|"slight_left"|"slight_right"|"turn_left"|"turn_right"|"stop"), directionalTurnCue, safestPathInstruction, sceneSummary, destinationProgress, environmentType ("indoor"|"outdoor"), matchedMemoryName, lightingCondition ("bright"|"moderate"|"dim"), obstacles (array of {id,name,clockPosition,distanceMeters,distanceSteps,zone,heightLevel,severity,avoidanceTip}), visibleObjects (array of {name,clockPosition,distanceText,zone,heightLevel,spatialNote})',
         });
+
+      if (fastScan) {
+        const urgentAlert = String(parsed.urgentAlert || 'Clear ahead, walk forward.');
+        const urgencyLevel =
+          parsed.urgencyLevel === 'danger' || parsed.urgencyLevel === 'caution'
+            ? parsed.urgencyLevel
+            : 'clear';
+        const safestPathDirection =
+          typeof parsed.safestPathDirection === 'string'
+            ? parsed.safestPathDirection
+            : 'straight';
+        const topName = String(parsed.topObstacleName || '').trim();
+        const zone =
+          parsed.topObstacleZone === 'left' || parsed.topObstacleZone === 'right'
+            ? parsed.topObstacleZone
+            : 'center';
+        const distM = Math.max(0.5, Number(parsed.distanceMeters) || 3);
+        const clockPos = zone === 'left' ? '10 o\'clock' : zone === 'right' ? '2 o\'clock' : '12 o\'clock';
+
+        res.json({
+          urgentAlert,
+          urgencyLevel,
+          safestPathDirection,
+          directionalTurnCue: urgentAlert,
+          safestPathInstruction: urgentAlert,
+          sceneSummary: topName && topName.toLowerCase() !== 'none'
+            ? `${topName} detected at ${clockPos} (~${distM.toFixed(1)}m). ${urgentAlert}`
+            : urgentAlert,
+          destinationProgress: destination ? `Heading toward ${destination}.` : 'Walking forward.',
+          environmentType: 'outdoor',
+          matchedMemoryName: '',
+          lightingCondition: 'moderate',
+          obstacles:
+            topName && topName.toLowerCase() !== 'none' && urgencyLevel !== 'clear'
+              ? [
+                  {
+                    id: `fast-${Date.now()}`,
+                    name: topName,
+                    clockPosition: clockPos,
+                    distanceMeters: distM,
+                    distanceSteps: Math.max(1, Math.round(distM / 0.7)),
+                    zone,
+                    heightLevel: 'waist',
+                    severity: urgencyLevel === 'danger' ? 'high' : 'medium',
+                    avoidanceTip: urgentAlert,
+                  },
+                ]
+              : [],
+          visibleObjects:
+            topName && topName.toLowerCase() !== 'none'
+              ? [
+                  {
+                    name: topName,
+                    clockPosition: clockPos,
+                    distanceText: `${distM.toFixed(1)}m`,
+                    zone,
+                    heightLevel: 'waist',
+                    spatialNote: urgentAlert,
+                  },
+                ]
+              : [],
+          analyzedAt: Date.now(),
+          source: 'online-gemini',
+          modelUsed: `${providerUsed.toUpperCase()}: ${modelUsed} (1s Fast)`,
+        });
+        return;
+      }
 
       res.json({
         ...parsed,
@@ -2412,8 +2513,8 @@ Live location context: ${street ? `${street} (${gpsLine})` : gpsLine}. Heading: 
 HOW YOU SPEAK & GUIDE:
 1. Sound like a genuine, calm, confident human Jarvis — natural rhythm, zero robotic tone, never read markdown, bullet lists, or asterisks.
 2. Be FAST, CLEAR, and PRECISE: give immediate answers in 1 to 2 crisp sentences unless the user asks for more detail.
-3. You continuously see the user's live camera feed (1 frame/sec). When the user asks what is ahead, where to walk, what sign says, or what object they are pointing at, identify objects immediately with exact direction and distance (e.g., "Step slightly left — chair 3 feet ahead at 1 o'clock; doorway clear on your left at 10 o'clock").
-4. If you spot a sudden close hazard (moving car, stairs, drop-off, blocked path, low overhang) while watching the camera, warn clearly and immediately with the safest step direction.
+3. You continuously see the user's live camera feed EVERY 1 SECOND (1 frame/sec). Whenever the user walks forward or asks what is ahead, immediately identify obstacles, doors, stairs, people, curbs, or vehicles with exact direction and distance so they stay 100% aware while walking forward (e.g., "Step slightly left — chair 3 feet ahead at 1 o'clock; doorway clear on your left").
+4. If you spot ANY new or close hazard while watching the 1-second camera feed (moving car, stairs, drop-off, blocked path, low overhang, approaching person), warn clearly and immediately with the safest step direction!
 5. The user can ask you ANYTHING — navigation, reading text/signs/medicine/labels, directions, general knowledge, math, science, weather concepts, or everyday conversation. Answer anything helpfully and accurately like a trusted human companion!
 6. When the user starts speaking over you, stop immediately and listen to their new request.`;
 

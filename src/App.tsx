@@ -198,8 +198,8 @@ export default function App() {
   // Multilingual Jarvis Voice, 62-Model Auto-Failover & Web-Cached Offline Models
   const [audioSettings, setAudioSettings] = useState<AudioSettings>({
     languageCode: 'en-US',
-    speechRate: 1.12,
-    autoScanIntervalSec: 3,
+    speechRate: 1.15,
+    autoScanIntervalSec: 1,
     spatialEarcons: true,
     hapticFeedback: true,
     voiceEngine: 'gemini',
@@ -267,6 +267,9 @@ export default function App() {
 
   const scanningLockRef = useRef(false);
   const lastSpokenAlertRef = useRef('');
+  const lastAutoSpokenKeyRef = useRef('');
+  const lastAutoSpokenAtRef = useRef(0);
+  const [liveScanTicks, setLiveScanTicks] = useState(0);
 
   const clearRestartListenTimer = useCallback(() => {
     if (restartListenTimerRef.current !== null) {
@@ -723,9 +726,11 @@ export default function App() {
         setCameraMode('live');
         setFacingMode(requestedFacing);
         resetOfflineMotionBaseline();
+        // Automatically start every-1-second continuous camera watch so the user gets immediate walk-forward awareness
+        setIsGuidanceActive(true);
         speakMessage(
-          `Live ${requestedFacing === 'environment' ? 'rear' : 'front'} camera eyes active. Double tap the camera view anytime to recalibrate.`,
-          { urgent: true, logType: 'system' }
+          `Live ${requestedFacing === 'environment' ? 'rear' : 'front'} camera active with every-second scan watch. Walking awareness is on.`,
+          { urgent: true, preferInstantLocal: true, logType: 'system' }
         );
       } catch {
         const msg =
@@ -739,7 +744,7 @@ export default function App() {
   );
 
   // Capture current visible camera/image frame onto offscreen canvas
-  // fastMode=true uses 512px JPEG (0.62 quality) for ~3x faster safety response!
+  // fastMode=true uses compact 416px JPEG (0.58 quality, ~14KB) for sub-second every-1-second identification!
   const captureCurrentFrame = useCallback(
     (fastMode = false): {
       canvas: HTMLCanvasElement;
@@ -752,8 +757,8 @@ export default function App() {
       const ctx = canvas.getContext('2d', { willReadFrequently: true });
       if (!ctx) return null;
 
-      const maxW = fastMode ? 512 : 768;
-      const quality = fastMode ? 0.62 : 0.78;
+      const maxW = fastMode ? 416 : 768;
+      const quality = fastMode ? 0.58 : 0.78;
 
       if (cameraMode === 'live' && videoRef.current && videoRef.current.videoWidth > 0) {
         const vw = videoRef.current.videoWidth;
@@ -1093,15 +1098,21 @@ export default function App() {
             setActiveMemoryId(localMatch.record.id);
           }
         } else {
-          const compactMemory = memories.slice(0, 10).map((m) => ({
-            name: m.name,
-            environment: m.environment,
-            objects: m.recognizedObjects.slice(0, 4),
-          }));
+          const isAutoFastScan = !options.manualTrigger && audioSettings.autoScanIntervalSec <= 1;
+          const compactMemory = isAutoFastScan
+            ? []
+            : memories.slice(0, 10).map((m) => ({
+                name: m.name,
+                environment: m.environment,
+                objects: m.recognizedObjects.slice(0, 4),
+              }));
 
-          // Race cloud vision against a strict 2.2s safety timeout so slow networks NEVER delay a blind user!
+          // Fast timeout (2.4s) so lean 1s Gemini fastScan completes reliably while 450ms on-device guard protects every frame!
           const controller = new AbortController();
-          const safetyTimer = window.setTimeout(() => controller.abort(), 2200);
+          const safetyTimer = window.setTimeout(
+            () => controller.abort(),
+            isAutoFastScan ? 2400 : 2800
+          );
           let res: Response;
           try {
             res = await fetch('/api/vision/analyze', {
@@ -1117,6 +1128,7 @@ export default function App() {
                 longitude: calibration.gpsLongitude,
                 liveStreetAddress: calibration.liveStreetAddress,
                 recalibrated: Boolean(options.recalibrated),
+                fastScan: isAutoFastScan,
                 model: audioSettings.cloudVisionModel,
                 autoFailover: audioSettings.autoQuotaFailover,
                 language: activeLanguage.name,
@@ -1136,6 +1148,7 @@ export default function App() {
         }
 
         setAnalysis(result);
+        setLiveScanTicks((c) => c + 1);
 
         // Automatically record newly visited spot to spatial location memory when enabled!
         if (audioSettings.autoRecordMemory && options.manualTrigger) {
@@ -1200,10 +1213,11 @@ export default function App() {
             primaryHazard.severity,
             audioSettings
           );
-        } else {
+        } else if (options.manualTrigger) {
           audioEngine.playClearPathChime(audioSettings.spatialEarcons);
         }
 
+        const isHazard = result.urgencyLevel !== 'clear';
         let spoken = result.urgentAlert;
         if (options.manualTrigger) {
           const turnPart = result.directionalTurnCue ? ` ${result.directionalTurnCue}` : '';
@@ -1218,17 +1232,50 @@ export default function App() {
               .join(', ');
             spoken += ` ${objSnippet}.`;
           }
-        }
+          lastAutoSpokenKeyRef.current = `${result.urgencyLevel}:${result.safestPathDirection}:${result.urgentAlert.toLowerCase()}`;
+          lastAutoSpokenAtRef.current = Date.now();
+          speakMessage(spoken, {
+            urgent: isHazard,
+            logType: 'alert',
+            urgency: result.urgencyLevel,
+          });
+        } else {
+          // Smart Every-1-Second Walk-Forward Speech Replay:
+          // - Immediately speaks ANY danger, new obstacle, or direction change (zero lag!)
+          // - Speaks "clear ahead" when path clears, then calmly re-confirms every 4s without cutting itself off
+          const topObjName = primaryHazard?.name || result.visibleObjects[0]?.name || 'clear';
+          const sceneKey = `${result.urgencyLevel}:${result.safestPathDirection}:${topObjName.toLowerCase()}`;
+          const now = Date.now();
+          const sceneChanged = sceneKey !== lastAutoSpokenKeyRef.current;
+          const elapsed = now - lastAutoSpokenAtRef.current;
+          const currentlySpeaking = audioEngine.isSpeaking();
 
-        const isHazard = result.urgencyLevel !== 'clear';
-        speakMessage(spoken, {
-          urgent: isHazard,
-          logType: 'alert',
-          urgency: result.urgencyLevel,
-        });
+          const shouldSpeakNow =
+            result.urgencyLevel === 'danger'
+              ? sceneChanged || elapsed >= 1500
+              : sceneChanged
+                ? !currentlySpeaking || isHazard
+                : elapsed >= (isHazard ? 2400 : 4000) && !currentlySpeaking;
+
+          if (shouldSpeakNow) {
+            lastAutoSpokenKeyRef.current = sceneKey;
+            lastAutoSpokenAtRef.current = now;
+            if (!primaryHazard && sceneChanged) {
+              audioEngine.playClearPathChime(audioSettings.spatialEarcons);
+            }
+            speakMessage(spoken, {
+              urgent: result.urgencyLevel === 'danger' || sceneChanged,
+              preferInstantLocal: audioSettings.autoScanIntervalSec <= 1 || isHazard,
+              logType: 'alert',
+              urgency: result.urgencyLevel,
+            });
+          }
+        }
       } catch (err) {
         const message = err instanceof Error ? err.message : 'Unable to reach vision service.';
-        setApiNotice(message);
+        if (options.manualTrigger) {
+          setApiNotice(message);
+        }
         void fetchModelRuntimeStatus();
         const localFallback = await analyzeFrameWithLocalModel(frame.canvas, {
           destination,
@@ -1238,15 +1285,34 @@ export default function App() {
           localModel: audioSettings.localVisionModel,
         });
         setAnalysis(localFallback);
+        setLiveScanTicks((c) => c + 1);
         const primaryHazard =
           localFallback.obstacles.find((o) => o.severity === 'high') || localFallback.obstacles[0];
         if (primaryHazard) {
           audioEngine.playObstacleEarcon(primaryHazard.zone, primaryHazard.severity, audioSettings);
         }
-        speakMessage(
-          `Cloud quota reached or busy. Auto-switched to local offline model: ${localFallback.urgentAlert} ${localFallback.safestPathInstruction}`,
-          { urgent: true, logType: 'alert', urgency: localFallback.urgencyLevel }
-        );
+        const localIsHazard = localFallback.urgencyLevel !== 'clear';
+        const now = Date.now();
+        const localKey = `${localFallback.urgencyLevel}:${localFallback.safestPathDirection}:${primaryHazard?.name || 'clear'}`;
+        if (
+          options.manualTrigger ||
+          localKey !== lastAutoSpokenKeyRef.current ||
+          now - lastAutoSpokenAtRef.current >= (localIsHazard ? 2000 : 4000)
+        ) {
+          lastAutoSpokenKeyRef.current = localKey;
+          lastAutoSpokenAtRef.current = now;
+          speakMessage(
+            options.manualTrigger
+              ? `Instant local scan: ${localFallback.urgentAlert} ${localFallback.safestPathInstruction}`
+              : localFallback.urgentAlert,
+            {
+              urgent: localIsHazard || Boolean(options.manualTrigger),
+              preferInstantLocal: true,
+              logType: 'alert',
+              urgency: localFallback.urgencyLevel,
+            }
+          );
+        }
       } finally {
         scanningLockRef.current = false;
         setIsScanning(false);
@@ -3756,6 +3822,8 @@ export default function App() {
               offlineMode={offlineMode}
               isScanning={isScanning || isLensInspecting || isRecallingLocation}
               isGuidanceActive={isGuidanceActive}
+              scanIntervalSec={audioSettings.autoScanIntervalSec}
+              liveScanTicks={liveScanTicks}
               analysis={analysis}
               calibration={calibration}
               onStartLiveCamera={() => void startLiveCamera(facingMode)}

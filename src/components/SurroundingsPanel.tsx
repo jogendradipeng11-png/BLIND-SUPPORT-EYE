@@ -1299,8 +1299,9 @@ export function SurroundingsPanel({
                 <span className="block text-xs font-semibold text-stone-600 dark:text-stone-400">
                   Automatic Camera Scan Pace
                 </span>
-                <div className="grid grid-cols-3 gap-1.5 rounded-xl bg-stone-100 p-1 dark:bg-white/[0.05]">
+                <div className="grid grid-cols-4 gap-1.5 rounded-xl bg-stone-100 p-1 dark:bg-white/[0.05]">
                   {[
+                    { value: 1, label: 'Live 1s' },
                     { value: 3, label: 'Rapid 3s' },
                     { value: 5, label: 'Balanced 5s' },
                     { value: 0, label: 'Manual' },

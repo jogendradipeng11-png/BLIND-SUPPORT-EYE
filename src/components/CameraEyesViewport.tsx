@@ -24,6 +24,8 @@ interface CameraEyesViewportProps {
   offlineMode: boolean;
   isScanning: boolean;
   isGuidanceActive: boolean;
+  scanIntervalSec?: number;
+  liveScanTicks?: number;
   analysis: VisionAnalysisResult | null;
   calibration: CalibrationState;
   onStartLiveCamera: () => void;
@@ -51,6 +53,8 @@ export function CameraEyesViewport({
   offlineMode,
   isScanning,
   isGuidanceActive,
+  scanIntervalSec = 1,
+  liveScanTicks = 0,
   analysis,
   calibration,
   onStartLiveCamera,
@@ -275,15 +279,35 @@ export function CameraEyesViewport({
             {offlineMode ? 'Offline Vision' : 'Live AI Vision'}
           </span>
           <span aria-hidden="true">·</span>
-          <span>
-            {isScanning
-              ? 'Scanning scene...'
-              : isGuidanceActive
-                ? 'Guidance Active'
+          <span className="font-mono tabular-nums">
+            {isGuidanceActive && scanIntervalSec > 0
+              ? `Every ${scanIntervalSec}s Scan${liveScanTicks > 0 ? ` (#${liveScanTicks})` : ''}`
+              : isScanning
+                ? 'Scanning scene...'
                 : 'Double-tap camera to recalibrate'}
           </span>
         </div>
       </div>
+
+      {/* Live Walk-Forward Instant Identification Banner (Outside lens so camera stays unobstructed) */}
+      {analysis && (
+        <div
+          role="status"
+          aria-live="polite"
+          className={`flex items-center justify-between gap-3 rounded-xl border px-3.5 py-2.5 text-xs sm:text-sm font-bold ${
+            analysis.urgencyLevel === 'danger'
+              ? 'border-red-500/60 bg-red-600/12 text-red-800 dark:text-red-200'
+              : analysis.urgencyLevel === 'caution'
+                ? 'border-amber-400/65 bg-amber-400/14 text-amber-950 dark:text-amber-200'
+                : 'border-emerald-500/55 bg-emerald-500/12 text-emerald-950 dark:text-emerald-200'
+          }`}
+        >
+          <span className="truncate">{analysis.urgentAlert}</span>
+          <span className="shrink-0 font-mono text-[11px] uppercase tracking-wide opacity-90">
+            {analysis.safestPathDirection.replace(/_/g, ' ')}
+          </span>
+        </div>
+      )}
 
       {cameraError && (
         <p
