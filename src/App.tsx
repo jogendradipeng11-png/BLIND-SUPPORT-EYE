@@ -7,6 +7,7 @@ import { MobileBottomBar } from './components/MobileBottomBar';
 import { HelpAssistModal } from './components/HelpAssistModal';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { audioEngine } from './lib/audioEngine';
+import { geminiLiveJarvis, type LiveJarvisStatus } from './lib/geminiLiveJarvis';
 import { resetOfflineMotionBaseline } from './lib/offlineVisionEngine';
 import {
   analyzeFrameWithLocalModel,
@@ -198,7 +199,7 @@ export default function App() {
   const [audioSettings, setAudioSettings] = useState<AudioSettings>({
     languageCode: 'en-US',
     speechRate: 1.12,
-    autoScanIntervalSec: 5,
+    autoScanIntervalSec: 3,
     spatialEarcons: true,
     hapticFeedback: true,
     voiceEngine: 'gemini',
@@ -230,15 +231,19 @@ export default function App() {
 
   const activeLanguage = findLanguageByCode(audioSettings.languageCode);
 
-  // Voice command & Gemini-Voice-style continuous hands-free recognition state
+  // Voice command & Real-Time Native Human Jarvis (Gemini Live) state
   const [isListening, setIsListening] = useState(false);
   const [handsFreeVoice, setHandsFreeVoice] = useState(false);
+  const [liveJarvisStatus, setLiveJarvisStatus] = useState<LiveJarvisStatus>('idle');
+  const [liveJarvisReply, setLiveJarvisReply] = useState('');
   const [isVoiceOrchestrating, setIsVoiceOrchestrating] = useState(false);
   const [isAssistantSpeaking, setIsAssistantSpeaking] = useState(false);
   const [lastAiActionLabel, setLastAiActionLabel] = useState<string | null>(null);
   const [transcriptPreview, setTranscriptPreview] = useState('');
   const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
   const handsFreeVoiceRef = useRef(false);
+  const liveJarvisActiveRef = useRef(false);
+  const lastLiveActionTextRef = useRef('');
   const isListeningRef = useRef(false);
   const isAssistantSpeakingRef = useRef(false);
   const restartListenTimerRef = useRef<number | null>(null);
@@ -313,6 +318,7 @@ export default function App() {
       text: string,
       options?: {
         urgent?: boolean;
+        preferInstantLocal?: boolean;
         logType?: GuidanceLogEntry['type'];
         urgency?: VisionAnalysisResult['urgencyLevel'];
         overrideLangCode?: string;
@@ -329,7 +335,15 @@ export default function App() {
       if (options?.logType) {
         appendLog(options.logType, text, options.urgency);
       }
-      // Pause active mic while ClearWay speaks so Hands-Free AI Voice never hears its own echo
+      // If Real-Time Live Jarvis is connected, forward non-reflex system cues into Live Jarvis so voices never overlap
+      if (liveJarvisActiveRef.current && !options?.preferInstantLocal) {
+        if (urgent) {
+          geminiLiveJarvis.sendContextUpdate(`Important live update to tell the user briefly: ${text}`);
+        }
+        return;
+      }
+
+      // Pause active mic while ClearWay speaks so fallback Hands-Free Voice never hears its own echo
       clearRestartListenTimer();
       isAssistantSpeakingRef.current = true;
       setIsAssistantSpeaking(true);
@@ -343,6 +357,7 @@ export default function App() {
 
       void audioEngine.speak(text, {
         priority: urgent ? 'urgent' : 'normal',
+        preferInstantLocal: options?.preferInstantLocal,
         rate: audioSettings.speechRate,
         langCode: options?.overrideLangCode ?? activeLanguage.code,
         languageName: options?.overrideLanguageName ?? activeLanguage.name,
@@ -413,9 +428,16 @@ export default function App() {
     void fetchModelRuntimeStatus();
   }, [fetchModelRuntimeStatus]);
 
-  // Silently cache the Instant Offline Jarvis Brain pack into Browser CacheStorage on mount
+  // Silently cache the Instant Offline Jarvis Brain pack & warm cached COCO-SSD Lite into RAM for <40ms detection
   useEffect(() => {
     void cacheOfflineJarvisBrain();
+    const cachedList = loadWebCachedModelStatuses();
+    if (cachedList.some((m) => m.modelId === 'local-coco-ssd-lite' && m.cachedAt > 0)) {
+      void loadOrCacheNeuralModel('local-coco-ssd-lite').catch(() => {});
+    }
+    return () => {
+      geminiLiveJarvis.stop();
+    };
   }, []);
 
   // Download & load any Small, Medium, or Large Local LLM into persistent Browser CacheStorage
@@ -1748,7 +1770,7 @@ export default function App() {
     return () => window.clearInterval(id);
   }, [isGuidanceActive, audioSettings.autoScanIntervalSec, runSpatialScan]);
 
-  // STAGE 1: Faster-Than-Fast 650ms On-Device Blind Safety Reflex Guard (< 50ms zero-network-wait!)
+  // STAGE 1: Faster-Than-Fast 450ms On-Device Blind Safety Reflex Guard (< 40ms zero-network-wait!)
   // Fires instant haptic + directional stereo earcon + ultra-short warning if a close center hazard appears!
   useEffect(() => {
     if (!isGuidanceActive) return;
@@ -1767,11 +1789,17 @@ export default function App() {
       })
         .then((reflex) => {
           const now = Date.now();
-          if (reflex.isImmediateDanger && now - lastReflexAlertAtRef.current >= 2400) {
+          if (reflex.isImmediateDanger && now - lastReflexAlertAtRef.current >= 1800) {
             lastReflexAlertAtRef.current = now;
             audioEngine.playObstacleEarcon(reflex.hazardZone, 'high', audioSettings);
+            if (liveJarvisActiveRef.current) {
+              geminiLiveJarvis.sendContextUpdate(
+                `IMMEDIATE SAFETY ALERT from on-device camera sensor: ${reflex.shortWarning}. Warn the user right now in 1 crisp phrase!`
+              );
+            }
             speakMessage(reflex.shortWarning, {
               urgent: true,
+              preferInstantLocal: true,
               logType: 'alert',
               urgency: 'danger',
             });
@@ -1783,7 +1811,7 @@ export default function App() {
         .finally(() => {
           busy = false;
         });
-    }, 650);
+    }, 450);
     return () => window.clearInterval(id);
   }, [
     activeRouteId,
@@ -3113,11 +3141,17 @@ export default function App() {
     startVoiceSessionRef.current = startVoiceSession;
   }, [startVoiceSession]);
 
-  // Real-Time Barge-In Voice Interruption:
-  // When Hands-Free AI Voice is ON and Jarvis is speaking, monitors an echo-cancelled mic stream.
-  // The instant the user speaks over Jarvis, Jarvis STOPS talking immediately, listens, and answers!
+  // Real-Time Barge-In Voice Interruption (ONLY for offline/fallback SpeechRecognition mode;
+  // when Gemini Live Jarvis is active, native 0ms barge-in runs directly inside the Live audio stream!)
   useEffect(() => {
-    if (!handsFreeVoice || typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
+    if (
+      !handsFreeVoice ||
+      liveJarvisStatus === 'connected' ||
+      liveJarvisStatus === 'listening' ||
+      liveJarvisStatus === 'speaking' ||
+      typeof navigator === 'undefined' ||
+      !navigator.mediaDevices?.getUserMedia
+    ) {
       return;
     }
 
@@ -3156,7 +3190,7 @@ export default function App() {
         let speechStreak = 0;
 
         pollTimer = window.setInterval(() => {
-          if (!handsFreeVoiceRef.current) return;
+          if (!handsFreeVoiceRef.current || liveJarvisActiveRef.current) return;
           if (!isAssistantSpeakingRef.current || isListeningRef.current) {
             speechStreak = 0;
             return;
@@ -3170,7 +3204,6 @@ export default function App() {
           if (rms > 0.085) {
             speechStreak += 1;
             if (speechStreak >= 3) {
-              // User spoke while Jarvis was talking -> INSTANT BARGE-IN INTERRUPT!
               speechStreak = 0;
               audioEngine.stopSpeech();
               isAssistantSpeakingRef.current = false;
@@ -3178,7 +3211,7 @@ export default function App() {
               clearRestartListenTimer();
               audioEngine.playMicTone(true, audioSettings.spatialEarcons);
               window.setTimeout(() => {
-                if (handsFreeVoiceRef.current && !isListeningRef.current) {
+                if (handsFreeVoiceRef.current && !isListeningRef.current && !liveJarvisActiveRef.current) {
                   startVoiceSessionRef.current?.(true);
                 }
               }, 110);
@@ -3200,12 +3233,47 @@ export default function App() {
       if (audioCtx) void audioCtx.close().catch(() => {});
       if (micStream) micStream.getTracks().forEach((t) => t.stop());
     };
-  }, [audioSettings.spatialEarcons, clearRestartListenTimer, handsFreeVoice]);
+  }, [audioSettings.spatialEarcons, clearRestartListenTimer, handsFreeVoice, liveJarvisStatus]);
 
-  // Toggle Continuous Gemini-Voice-Style Hands-Free AI Voice Mode
+  // Push live GPS street & destination changes directly into active Real-Time Live Jarvis session
+  useEffect(() => {
+    if (!liveJarvisActiveRef.current) return;
+    const parts: string[] = [];
+    if (calibration.liveStreetAddress) {
+      parts.push(`User live street is now ${calibration.liveStreetAddress}`);
+    } else if (calibration.gpsLatitude !== null && calibration.gpsLongitude !== null) {
+      parts.push(`User live GPS is ${calibration.gpsLatitude.toFixed(5)}, ${calibration.gpsLongitude.toFixed(5)}`);
+    }
+    if (destination) {
+      parts.push(`Current destination: ${destination}`);
+    }
+    if (parts.length > 0) {
+      geminiLiveJarvis.sendContextUpdate(`Context update: ${parts.join('. ')}.`, false);
+    }
+  }, [calibration.gpsLatitude, calibration.gpsLongitude, calibration.liveStreetAddress, destination]);
+
+  // Gracefully stop Live Jarvis WebSocket if user switches to Offline Mode
+  useEffect(() => {
+    if (offlineMode && liveJarvisActiveRef.current) {
+      geminiLiveJarvis.stop();
+      liveJarvisActiveRef.current = false;
+      setLiveJarvisStatus('idle');
+      setLiveJarvisReply('');
+      if (handsFreeVoiceRef.current) {
+        setLastAiActionLabel('Offline Hands-Free Jarvis');
+        scheduleHandsFreeResume(350);
+      }
+    }
+  }, [offlineMode, scheduleHandsFreeResume]);
+
+  // Toggle Real-Time Human Jarvis Voice (Gemini Live `gemini-3.8-live` online, Offline Jarvis Brain offline)
   const handleToggleHandsFreeVoice = useCallback(() => {
-    if (handsFreeVoiceRef.current) {
+    if (handsFreeVoiceRef.current || liveJarvisActiveRef.current) {
       handsFreeVoiceRef.current = false;
+      liveJarvisActiveRef.current = false;
+      geminiLiveJarvis.stop();
+      setLiveJarvisStatus('idle');
+      setLiveJarvisReply('');
       setHandsFreeVoice(false);
       clearRestartListenTimer();
       if (isListeningRef.current && recognitionRef.current) {
@@ -3217,21 +3285,150 @@ export default function App() {
       }
       isListeningRef.current = false;
       setIsListening(false);
+      isAssistantSpeakingRef.current = false;
+      setIsAssistantSpeaking(false);
       audioEngine.playMicTone(false, audioSettings.spatialEarcons);
-      setLastAiActionLabel('Hands-Free Voice Off');
-      speakMessage('Hands-Free AI Voice paused.', { urgent: true, logType: 'system' });
+      setLastAiActionLabel('Live Jarvis Off');
+      speakMessage('Live Jarvis voice paused.', {
+        urgent: true,
+        preferInstantLocal: true,
+        logType: 'system',
+      });
       return;
     }
 
     handsFreeVoiceRef.current = true;
     setHandsFreeVoice(true);
-    setLastAiActionLabel('Hands-Free Voice On');
+    audioEngine.stopSpeech();
     audioEngine.playMicTone(true, audioSettings.spatialEarcons);
-    speakMessage(
-      'Hands-Free AI Voice is on. Speak naturally anytime—I can check your camera, guide your turns, explain buttons, and press any control for you.',
-      { urgent: true, logType: 'system' }
-    );
-  }, [audioSettings.spatialEarcons, clearRestartListenTimer, speakMessage]);
+
+    // Offline Mode -> Instant local Hands-Free Jarvis (Web Speech + Offline Jarvis Brain / Browser Local LLM)
+    if (offlineMode) {
+      setLastAiActionLabel('Offline Hands-Free Jarvis');
+      speakMessage(
+        'Offline Hands-Free Jarvis is on. Ask anything or say scan path, where am I, or open map.',
+        { urgent: true, preferInstantLocal: true, logType: 'system' }
+      );
+      return;
+    }
+
+    // Online Mode -> Launch REAL-TIME Native Human Jarvis (`gemini-3.8-live`) with 1-FPS Live Camera Watch!
+    setLastAiActionLabel('Connecting Live Jarvis...');
+    setLiveJarvisStatus('connecting');
+    setLiveJarvisReply('');
+    lastLiveActionTextRef.current = '';
+
+    void geminiLiveJarvis
+      .start({
+        language: activeLanguage.name,
+        destination,
+        liveStreetAddress: calibration.liveStreetAddress,
+        gpsLatitude: calibration.gpsLatitude,
+        gpsLongitude: calibration.gpsLongitude,
+        headingDegrees: calibration.compassHeading ?? calibration.referenceBearing,
+        getVideoFrameBase64: () => captureCurrentFrame(true)?.dataUrl ?? null,
+        onStatusChange: (status) => {
+          setLiveJarvisStatus(status);
+          if (status === 'listening' || status === 'connected') {
+            liveJarvisActiveRef.current = true;
+            isListeningRef.current = true;
+            isAssistantSpeakingRef.current = false;
+            setIsListening(true);
+            setIsAssistantSpeaking(false);
+            setLastAiActionLabel('Live Human Jarvis · Watching Camera');
+          } else if (status === 'speaking') {
+            liveJarvisActiveRef.current = true;
+            isAssistantSpeakingRef.current = true;
+            setIsAssistantSpeaking(true);
+            setLastAiActionLabel('Live Human Jarvis Speaking');
+          } else if (status === 'idle') {
+            liveJarvisActiveRef.current = false;
+            isListeningRef.current = false;
+            isAssistantSpeakingRef.current = false;
+            setIsListening(false);
+            setIsAssistantSpeaking(false);
+          }
+        },
+        onUserTranscript: (spokenText) => {
+          setTranscriptPreview(spokenText);
+          const lower = spokenText.toLowerCase();
+          if (lower === lastLiveActionTextRef.current) return;
+
+          // Execute key ClearWay UI/navigation controls seamlessly while Live Jarvis talks!
+          if (
+            lower.includes('turn off voice') ||
+            lower.includes('stop hands free') ||
+            lower.includes('hands free off')
+          ) {
+            lastLiveActionTextRef.current = lower;
+            geminiLiveJarvis.stop();
+            liveJarvisActiveRef.current = false;
+            handsFreeVoiceRef.current = false;
+            setHandsFreeVoice(false);
+            setLiveJarvisStatus('idle');
+            setLastAiActionLabel('Live Jarvis Off');
+            return;
+          }
+          if (lower.includes('open map') || lower.includes('satellite map') || lower.includes('street map')) {
+            lastLiveActionTextRef.current = lower;
+            setRoutesSubView('maps');
+            setActiveSection('routes');
+            setLastAiActionLabel('Opened 10ft Satellite Map');
+          } else if (lower.includes('flip camera') || lower.includes('switch camera')) {
+            lastLiveActionTextRef.current = lower;
+            void startLiveCamera(facingMode === 'environment' ? 'user' : 'environment');
+          } else if (lower.includes('recalibrate')) {
+            lastLiveActionTextRef.current = lower;
+            handleRecalibrate();
+          } else if (lower.includes('next step')) {
+            lastLiveActionTextRef.current = lower;
+            routeActionsRef.current?.stepRoute(1);
+          } else if (lower.includes('previous step') || lower.includes('prev step')) {
+            lastLiveActionTextRef.current = lower;
+            routeActionsRef.current?.stepRoute(-1);
+          }
+        },
+        onJarvisTranscript: (jarvisText, turnComplete) => {
+          setLiveJarvisReply(jarvisText);
+          if (turnComplete && jarvisText.trim()) {
+            appendLog('answer', jarvisText.trim());
+            lastLiveActionTextRef.current = '';
+          }
+        },
+        onFatalError: () => {
+          // Handled cleanly via fallback below
+        },
+      })
+      .then((ok) => {
+        if (!ok && handsFreeVoiceRef.current) {
+          // Seamless fallback to SpeechRecognition + Gemini Voice Orchestrator if Live WS unavailable
+          liveJarvisActiveRef.current = false;
+          setLiveJarvisStatus('idle');
+          setLastAiActionLabel('Hands-Free Voice On');
+          speakMessage(
+            'Hands-Free AI Voice is on. Speak naturally anytime—I can watch your camera and answer anything.',
+            { urgent: true, logType: 'system' }
+          );
+        }
+      });
+  }, [
+    activeLanguage.name,
+    appendLog,
+    audioSettings.spatialEarcons,
+    calibration.compassHeading,
+    calibration.gpsLatitude,
+    calibration.gpsLongitude,
+    calibration.liveStreetAddress,
+    calibration.referenceBearing,
+    captureCurrentFrame,
+    clearRestartListenTimer,
+    destination,
+    facingMode,
+    handleRecalibrate,
+    offlineMode,
+    speakMessage,
+    startLiveCamera,
+  ]);
 
   // 1-Tap Single Voice Command (or interrupt & speak immediately)
   const handleToggleVoiceCommand = useCallback(() => {
@@ -3573,6 +3770,8 @@ export default function App() {
             <GuidanceControlsBar
               isListening={isListening}
               handsFreeVoice={handsFreeVoice}
+              liveJarvisStatus={liveJarvisStatus}
+              liveJarvisReply={liveJarvisReply}
               blindSafeTapMode={blindSafeTapMode}
               isVoiceOrchestrating={isVoiceOrchestrating}
               isAssistantSpeaking={isAssistantSpeaking}

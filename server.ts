@@ -1,8 +1,10 @@
 import 'dotenv/config';
+import http from 'http';
 import express from 'express';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
+import { WebSocketServer, WebSocket } from 'ws';
+import { GoogleGenAI, Modality, ThinkingLevel, Type, type LiveServerMessage } from '@google/genai';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -19,9 +21,9 @@ interface ServerModelEntry {
 }
 
 const CLOUD_MODEL_ROUTING_TABLE: ServerModelEntry[] = [
-  // Google Gemini Free
-  { id: 'gemini-4-hydrogen', provider: 'gemini', supportsVision: true, priority: 1 },
-  { id: 'gemini-3.1-flash-lite', provider: 'gemini', supportsVision: true, priority: 2 },
+  // Google Gemini Free (gemini-3.1-flash-lite first for ultra-fast camera recognition & instant replies)
+  { id: 'gemini-3.1-flash-lite', provider: 'gemini', supportsVision: true, priority: 1 },
+  { id: 'gemini-4-hydrogen', provider: 'gemini', supportsVision: true, priority: 2 },
   // Groq Fast Cloud Vision & Text
   { id: 'meta-llama/llama-4-scout-17b-16e-instruct', provider: 'groq', supportsVision: true, priority: 5 },
   { id: 'meta-llama/llama-4-maverick-17b-128e-instruct', provider: 'groq', supportsVision: true, priority: 6 },
@@ -131,19 +133,45 @@ function resolveLanguageName(requested?: unknown): string {
   return 'English';
 }
 
+let sharedGeminiClient: GoogleGenAI | null = null;
+let sharedTtsGeminiClient: GoogleGenAI | null = null;
+
 function getGeminiClient(): GoogleGenAI {
   const apiKey = process.env.GEMINI_API_KEY;
   if (!apiKey) {
     throw new Error('GEMINI_API_KEY is not configured on the server.');
   }
-  return new GoogleGenAI({
-    apiKey,
-    httpOptions: {
-      headers: {
-        'User-Agent': 'aistudio-build',
+  if (!sharedGeminiClient) {
+    sharedGeminiClient = new GoogleGenAI({
+      apiKey,
+      httpOptions: {
+        headers: {
+          'User-Agent': 'aistudio-build',
+        },
       },
-    },
-  });
+    });
+  }
+  return sharedGeminiClient;
+}
+
+// speechMetadata and speechConfig require v1beta (@google/genai >= 3.0.0 defaults to v1).
+function getTtsGeminiClient(): GoogleGenAI {
+  const apiKey = process.env.GEMINI_API_KEY;
+  if (!apiKey) {
+    throw new Error('GEMINI_API_KEY is not configured on the server.');
+  }
+  if (!sharedTtsGeminiClient) {
+    sharedTtsGeminiClient = new GoogleGenAI({
+      apiKey,
+      apiVersion: 'v1beta',
+      httpOptions: {
+        headers: {
+          'User-Agent': 'aistudio-build',
+        },
+      },
+    });
+  }
+  return sharedTtsGeminiClient;
 }
 
 function isRetryableOverloadError(err: unknown): boolean {
@@ -2211,7 +2239,7 @@ Rules:
     }
   });
 
-  // Multilingual Complete AI Voice synthesis via free-tier Gemini 3.8 Flash Lite TTS
+  // Multilingual Natural Human Jarvis Voice synthesis via free-tier Gemini 3.8 Flash Lite TTS (v1beta)
   app.post('/api/voice/tts', async (req, res) => {
     try {
       const { text, languageName = 'English' } = req.body ?? {};
@@ -2220,19 +2248,23 @@ Rules:
         return;
       }
 
-      const ai = getGeminiClient();
+      const ttsAi = getTtsGeminiClient();
       const clipped = text.trim().slice(0, 750);
+      const cleanLang = resolveLanguageName(languageName);
 
       let response;
       try {
-        response = await ai.models.generateContent({
+        response = await ttsAi.models.generateContent({
           model: 'gemini-3.8-flash-lite-tts',
           contents: [
             {
               role: 'user',
               parts: [
                 {
-                  text: `Speak calmly and clearly in ${languageName}: ${clipped}`,
+                  text: clipped,
+                  speechMetadata: {
+                    style: `Warm, calm, ultra-clear real human Jarvis guide speaking naturally and briskly in ${cleanLang}`,
+                  },
                 },
               ],
             },
@@ -2241,13 +2273,13 @@ Rules:
             responseModalities: ['AUDIO'],
             speechConfig: {
               voiceConfig: {
-                prebuiltVoiceConfig: { voiceName: 'Kore' },
+                prebuiltVoiceConfig: { voiceName: 'Charon' },
               },
             },
           },
         });
-      } catch {
-        // Gracefully signal client to use instant on-device multilingual SpeechSynthesis without console 400 errors
+      } catch (err) {
+        console.warn('[ClearWay TTS fallback]', err instanceof Error ? err.message : String(err));
         res.json({
           audioBase64: null,
           fallback: 'browser-tts',
@@ -2268,6 +2300,7 @@ Rules:
       res.json({
         audioBase64: base64Audio,
         mimeType: inlineAudio?.mimeType || 'audio/wav',
+        voiceName: 'Charon',
       });
     } catch {
       res.json({
@@ -2322,8 +2355,197 @@ Rules:
     app.use(vite.middlewares);
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  const httpServer = http.createServer(app);
+
+  // Real-Time Native Human Jarvis Voice + 1-FPS Live Camera Bridge (Gemini Live API: gemini-3.8-live)
+  const liveJarvisWss = new WebSocketServer({
+    server: httpServer,
+    path: '/api/live/jarvis',
+  });
+
+  liveJarvisWss.on('connection', (clientWs) => {
+    type LiveSessionHandle = Awaited<ReturnType<GoogleGenAI['live']['connect']>>;
+    let liveSession: LiveSessionHandle | null = null;
+    let isConnecting = false;
+    let isClosed = false;
+
+    const safeSend = (payload: Record<string, unknown>) => {
+      if (clientWs.readyState === WebSocket.OPEN) {
+        clientWs.send(JSON.stringify(payload));
+      }
+    };
+
+    const connectLiveSession = async (initPayload?: {
+      language?: string;
+      destination?: string;
+      liveStreetAddress?: string | null;
+      gpsLatitude?: number | null;
+      gpsLongitude?: number | null;
+      headingDegrees?: number | null;
+    }) => {
+      if (liveSession || isConnecting || isClosed) return;
+      isConnecting = true;
+      try {
+        const ai = getTtsGeminiClient();
+        const lang = resolveLanguageName(initPayload?.language);
+        const dest =
+          typeof initPayload?.destination === 'string' && initPayload.destination.trim()
+            ? initPayload.destination.trim()
+            : 'safe walking';
+        const street =
+          typeof initPayload?.liveStreetAddress === 'string' && initPayload.liveStreetAddress.trim()
+            ? initPayload.liveStreetAddress.trim()
+            : null;
+        const gpsLine =
+          typeof initPayload?.gpsLatitude === 'number' && typeof initPayload?.gpsLongitude === 'number'
+            ? `${initPayload.gpsLatitude.toFixed(6)}, ${initPayload.gpsLongitude.toFixed(6)}`
+            : 'live GPS tracking';
+        const headingLine =
+          typeof initPayload?.headingDegrees === 'number'
+            ? `${Math.round(initPayload.headingDegrees)}°`
+            : 'unknown';
+
+        const systemInstruction = `You are Jarvis inside ClearWay — a real-time, ultra-clear, warm, human-sounding voice companion and live camera guide for a blind or visually impaired person.
+Current language: ${lang}. Speak strictly in ${lang}.
+Live location context: ${street ? `${street} (${gpsLine})` : gpsLine}. Heading: ${headingLine}. Current destination: ${dest}.
+
+HOW YOU SPEAK & GUIDE:
+1. Sound like a genuine, calm, confident human Jarvis — natural rhythm, zero robotic tone, never read markdown, bullet lists, or asterisks.
+2. Be FAST, CLEAR, and PRECISE: give immediate answers in 1 to 2 crisp sentences unless the user asks for more detail.
+3. You continuously see the user's live camera feed (1 frame/sec). When the user asks what is ahead, where to walk, what sign says, or what object they are pointing at, identify objects immediately with exact direction and distance (e.g., "Step slightly left — chair 3 feet ahead at 1 o'clock; doorway clear on your left at 10 o'clock").
+4. If you spot a sudden close hazard (moving car, stairs, drop-off, blocked path, low overhang) while watching the camera, warn clearly and immediately with the safest step direction.
+5. The user can ask you ANYTHING — navigation, reading text/signs/medicine/labels, directions, general knowledge, math, science, weather concepts, or everyday conversation. Answer anything helpfully and accurately like a trusted human companion!
+6. When the user starts speaking over you, stop immediately and listen to their new request.`;
+
+        liveSession = await ai.live.connect({
+          model: 'gemini-3.8-live',
+          config: {
+            responseModalities: [Modality.AUDIO],
+            speechConfig: {
+              voiceConfig: {
+                prebuiltVoiceConfig: { voiceName: 'Charon' },
+              },
+            },
+            inputAudioTranscription: {},
+            outputAudioTranscription: {},
+            systemInstruction,
+          },
+          callbacks: {
+            onmessage: (message: LiveServerMessage) => {
+              if (isClosed) return;
+              const sc = message.serverContent;
+              if (sc?.interrupted) {
+                safeSend({ type: 'interrupted' });
+              }
+              for (const part of sc?.modelTurn?.parts ?? []) {
+                if (part.inlineData?.data) {
+                  safeSend({ type: 'audio', data: part.inlineData.data });
+                }
+              }
+              if (sc?.inputTranscription?.text) {
+                safeSend({ type: 'inputTranscript', text: sc.inputTranscription.text });
+              }
+              if (sc?.outputTranscription?.text) {
+                safeSend({ type: 'outputTranscript', text: sc.outputTranscription.text });
+              }
+              if (sc?.turnComplete) {
+                safeSend({ type: 'turnComplete' });
+              }
+            },
+            onerror: (err) => {
+              safeSend({
+                type: 'error',
+                message: err?.message || 'Live Jarvis audio stream encountered an error.',
+              });
+            },
+            onclose: () => {
+              liveSession = null;
+              if (!isClosed) {
+                safeSend({ type: 'closed' });
+              }
+            },
+          },
+        });
+
+        if (isClosed && liveSession) {
+          liveSession.close();
+          liveSession = null;
+        } else if (liveSession) {
+          safeSend({ type: 'ready', voiceName: 'Charon', model: 'gemini-3.8-live' });
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Unable to start real-time Gemini Live Jarvis.';
+        safeSend({ type: 'error', message: msg });
+        clientWs.close();
+      } finally {
+        isConnecting = false;
+      }
+    };
+
+    clientWs.on('message', (raw) => {
+      if (isClosed) return;
+      try {
+        const msg = JSON.parse(raw.toString()) as {
+          type?: string;
+          data?: string;
+          text?: string;
+          language?: string;
+          destination?: string;
+          liveStreetAddress?: string | null;
+          gpsLatitude?: number | null;
+          gpsLongitude?: number | null;
+          headingDegrees?: number | null;
+        };
+
+        if (msg.type === 'init') {
+          void connectLiveSession(msg);
+          return;
+        }
+
+        if (!liveSession) {
+          return;
+        }
+
+        if (msg.type === 'audio' && typeof msg.data === 'string' && msg.data.length > 0) {
+          liveSession.sendRealtimeInput({
+            audio: { data: msg.data, mimeType: 'audio/pcm;rate=16000' },
+          });
+        } else if (msg.type === 'video' && typeof msg.data === 'string' && msg.data.length > 0) {
+          liveSession.sendRealtimeInput({
+            video: { data: msg.data, mimeType: 'image/jpeg' },
+          });
+        } else if (msg.type === 'text' && typeof msg.text === 'string' && msg.text.trim()) {
+          const shouldRespond = (msg as { turnComplete?: boolean }).turnComplete !== false;
+          liveSession.sendClientContent({
+            turns: [{ role: 'user', parts: [{ text: msg.text.trim().slice(0, 600) }] }],
+            turnComplete: shouldRespond,
+          });
+        }
+      } catch {
+        // Ignore malformed websocket frames
+      }
+    });
+
+    const cleanup = () => {
+      if (isClosed) return;
+      isClosed = true;
+      if (liveSession) {
+        try {
+          liveSession.close();
+        } catch {
+          // Ignore close errors
+        }
+        liveSession = null;
+      }
+    };
+
+    clientWs.on('close', cleanup);
+    clientWs.on('error', cleanup);
+  });
+
+  httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`ClearWay server running at http://0.0.0.0:${PORT}`);
+    console.log(`Real-time Gemini Live Jarvis WebSocket active at ws://0.0.0.0:${PORT}/api/live/jarvis`);
   });
 }
 

@@ -14,9 +14,13 @@ import {
   WifiOff,
 } from 'lucide-react';
 
+import type { LiveJarvisStatus } from '../lib/geminiLiveJarvis';
+
 interface GuidanceControlsBarProps {
   isListening: boolean;
   handsFreeVoice: boolean;
+  liveJarvisStatus?: LiveJarvisStatus;
+  liveJarvisReply?: string;
   blindSafeTapMode: boolean;
   isVoiceOrchestrating: boolean;
   isAssistantSpeaking: boolean;
@@ -42,6 +46,8 @@ interface GuidanceControlsBarProps {
 export function GuidanceControlsBar({
   isListening,
   handsFreeVoice,
+  liveJarvisStatus = 'idle',
+  liveJarvisReply = '',
   blindSafeTapMode,
   isVoiceOrchestrating,
   isAssistantSpeaking,
@@ -88,13 +94,19 @@ export function GuidanceControlsBar({
             aria-hidden="true"
           />
           <span className="truncate">
-            {handsFreeVoice
-              ? isAssistantSpeaking
-                ? 'Hands-Free: AI Speaking...'
-                : isVoiceOrchestrating
-                  ? 'Hands-Free: Checking...'
-                  : 'Hands-Free AI Voice: ON'
-              : 'Start Hands-Free AI Voice'}
+            {liveJarvisStatus === 'connecting'
+              ? 'Connecting Real-Time Jarvis...'
+              : liveJarvisStatus === 'speaking'
+                ? 'Live Jarvis Speaking (Interrupt Anytime)'
+                : liveJarvisStatus === 'listening' || liveJarvisStatus === 'connected'
+                  ? 'Live Human Jarvis: ON (Watching Camera)'
+                  : handsFreeVoice
+                    ? isAssistantSpeaking
+                      ? 'Jarvis Speaking...'
+                      : isVoiceOrchestrating
+                        ? 'Jarvis Checking...'
+                        : 'Hands-Free Jarvis: ON'
+                    : 'Start Live Human Jarvis Voice'}
           </span>
         </button>
 
@@ -169,17 +181,23 @@ export function GuidanceControlsBar({
           className="flex min-h-[46px] items-center justify-center gap-2 rounded-xl border border-amber-400/55 bg-amber-400/10 px-3.5 py-2 text-xs font-bold text-amber-950 hover:bg-amber-400/20 dark:text-amber-300 transition-colors cursor-pointer"
         >
           <Map className="h-4 w-4 shrink-0" aria-hidden="true" />
-          <span>Close-Up Street Map &amp; Save Route</span>
+          <span>10ft Satellite Map &amp; Save Route</span>
         </button>
       </div>
 
-      {/* Live Speech Transcript & AI Button Action Confirmation Strip */}
-      {(isListening || handsFreeVoice || isVoiceOrchestrating || transcriptPreview || lastAiActionLabel) && (
+      {/* Live Speech Transcript & Real-Time Human Jarvis Caption Strip */}
+      {(isListening ||
+        handsFreeVoice ||
+        liveJarvisStatus !== 'idle' ||
+        isVoiceOrchestrating ||
+        transcriptPreview ||
+        liveJarvisReply ||
+        lastAiActionLabel) && (
         <div
           role="status"
           aria-live="polite"
           className={`flex flex-wrap items-center justify-between gap-2 rounded-xl border px-4 py-2.5 text-xs sm:text-sm ${
-            handsFreeVoice
+            handsFreeVoice || liveJarvisStatus !== 'idle'
               ? 'border-emerald-500/45 bg-emerald-500/10 text-emerald-950 dark:text-emerald-100'
               : 'border-amber-400/45 bg-amber-50 text-stone-900 dark:bg-amber-400/10 dark:text-amber-100'
           }`}
@@ -187,25 +205,29 @@ export function GuidanceControlsBar({
           <div className="flex min-w-0 flex-1 items-center gap-2">
             <Sparkles
               className={`h-4 w-4 shrink-0 ${
-                handsFreeVoice ? 'text-emerald-600 dark:text-emerald-400' : 'text-amber-500 dark:text-amber-400'
-              } ${isVoiceOrchestrating ? 'animate-spin' : ''}`}
+                handsFreeVoice || liveJarvisStatus !== 'idle'
+                  ? 'text-emerald-600 dark:text-emerald-400'
+                  : 'text-amber-500 dark:text-amber-400'
+              } ${isVoiceOrchestrating || liveJarvisStatus === 'connecting' ? 'animate-spin' : ''}`}
               aria-hidden="true"
             />
             <p className="truncate font-medium">
-              {isVoiceOrchestrating
-                ? `AI checking & handling: "${transcriptPreview}"...`
-                : isListening
-                  ? transcriptPreview
-                    ? `Hearing: "${transcriptPreview}"`
-                    : 'Listening... Just speak naturally: "What is ahead?", "Read signs", "Where am I?", "Explain buttons", or any command.'
-                  : transcriptPreview
-                    ? `You said: "${transcriptPreview}"`
-                    : 'Hands-Free AI Voice ready — speak anytime to control every button & check your camera.'}
+              {liveJarvisReply
+                ? `Jarvis: "${liveJarvisReply}"`
+                : isVoiceOrchestrating
+                  ? `Jarvis checking: "${transcriptPreview}"...`
+                  : isListening
+                    ? transcriptPreview
+                      ? `Hearing: "${transcriptPreview}"`
+                      : 'Live Human Jarvis listening & watching camera — ask anything or interrupt anytime.'
+                    : transcriptPreview
+                      ? `You said: "${transcriptPreview}"`
+                      : 'Real-Time Human Jarvis ready — speak anytime to ask anything or guide your walk.'}
             </p>
           </div>
           {lastAiActionLabel && (
             <span className="shrink-0 font-mono text-[11px] font-bold uppercase tracking-wide text-emerald-700 dark:text-emerald-300">
-              AI: {lastAiActionLabel}
+              {lastAiActionLabel}
             </span>
           )}
         </div>

@@ -195,10 +195,9 @@ class ClearWayAudioEngine {
   }
 
   /**
-   * Speaks navigation text immediately. Urgent hazard alerts always use zero-latency
-   * on-device speechSynthesis so quick adjustments happen instantaneously.
-   * When voiceEngine is 'gemini' and online (for non-urgent full descriptions), requests
-   * Gemini 3.8 Flash Lite TTS WAV and falls back seamlessly to Web Speech API if unavailable.
+   * Speaks navigation text with real human Gemini 3.8 Flash Lite voice (`Charon`) whenever online
+   * and `useGeminiTts` is enabled. Reflex collision alerts (`preferInstantLocal: true`) or offline
+   * mode use instant zero-latency on-device speechSynthesis.
    */
   public async speak(
     text: string,
@@ -209,6 +208,7 @@ class ClearWayAudioEngine {
       languageName?: string;
       useGeminiTts?: boolean;
       offlineMode?: boolean;
+      preferInstantLocal?: boolean;
       onStart?: () => void;
       onEnd?: () => void;
     } = {}
@@ -222,6 +222,7 @@ class ClearWayAudioEngine {
       languageName = 'English',
       useGeminiTts = false,
       offlineMode = false,
+      preferInstantLocal = false,
       onStart,
       onEnd,
     } = options;
@@ -230,21 +231,25 @@ class ClearWayAudioEngine {
       this.stopSpeech();
     }
 
-    // Use Gemini Natural AI Voice when enabled, online, and non-urgent
-    if (useGeminiTts && !offlineMode && priority !== 'urgent') {
+    // Use real human Gemini Jarvis voice (v1beta Charon) when online unless 0ms local reflex is requested
+    if (useGeminiTts && !offlineMode && !preferInstantLocal) {
+      const controller = new AbortController();
+      const timeoutId = window.setTimeout(() => controller.abort(), 2400);
       try {
         const res = await fetch('/api/voice/tts', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
+          signal: controller.signal,
           body: JSON.stringify({ text, languageName }),
         });
+        window.clearTimeout(timeoutId);
         if (res.ok) {
           const data = (await res.json()) as { audioBase64?: string; mimeType?: string };
           if (data.audioBase64) {
             this.stopSpeech();
             const mime = data.mimeType || 'audio/wav';
             const audio = new Audio(`data:${mime};base64,${data.audioBase64}`);
-            audio.playbackRate = Math.min(1.6, Math.max(0.85, rate));
+            audio.playbackRate = Math.min(1.5, Math.max(0.9, rate));
             this.activeHtmlAudio = audio;
             audio.onplay = () => onStart?.();
             audio.onended = () => {
@@ -260,7 +265,8 @@ class ClearWayAudioEngine {
           }
         }
       } catch {
-        // Fallback immediately to local Web Speech API
+        window.clearTimeout(timeoutId);
+        // Fallback immediately to on-device voice
       }
     }
 

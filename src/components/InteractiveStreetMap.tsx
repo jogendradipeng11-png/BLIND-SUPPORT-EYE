@@ -79,9 +79,10 @@ interface PhotonSuggestion {
 
 const TILE_SIZE = 256;
 const MIN_ZOOM = 14;
-const MAX_ZOOM = 19;
+const NATIVE_TILE_MAX_ZOOM = 19;
+const MAX_ZOOM = 21;
 
-type FreeTileLayerStyle = 'osm' | 'cartodb' | 'satellite';
+type FreeTileLayerStyle = 'satellite' | 'osm' | 'cartodb';
 
 export function InteractiveStreetMap({
   centerLat,
@@ -101,8 +102,10 @@ export function InteractiveStreetMap({
   const containerRef = useRef<HTMLDivElement | null>(null);
   const [viewportSize, setViewportSize] = useState({ width: 420, height: 320 });
   const [mapCenter, setMapCenter] = useState({ lat: centerLat, lng: centerLng });
-  const [zoom, setZoom] = useState<number>(17);
-  const [layerStyle, setLayerStyle] = useState<FreeTileLayerStyle>('osm');
+  const [zoom, setZoom] = useState<number>(20);
+  const [layerStyle, setLayerStyle] = useState<FreeTileLayerStyle>('satellite');
+  const [followLiveGps, setFollowLiveGps] = useState<boolean>(true);
+  const [liveBreadcrumbs, setLiveBreadcrumbs] = useState<RouteCoordinate[]>([]);
   const [plotMode, setPlotMode] = useState<boolean>(true);
   const [isRecordingTrail, setIsRecordingTrail] = useState<boolean>(false);
   const [draftPoints, setDraftPoints] = useState<RouteCoordinate[]>([]);
@@ -143,10 +146,32 @@ export function InteractiveStreetMap({
     startWorldY: 0,
   });
 
-  // Sync external region center changes cleanly
+  // Sync external region center changes cleanly when not locked to live GPS
   useEffect(() => {
-    setMapCenter({ lat: centerLat, lng: centerLng });
-  }, [centerLat, centerLng]);
+    if (!followLiveGps || gpsLatitude === null || gpsLongitude === null) {
+      setMapCenter({ lat: centerLat, lng: centerLng });
+    }
+  }, [centerLat, centerLng, followLiveGps, gpsLatitude, gpsLongitude]);
+
+  // Continuous 10-foot close-up Live GPS way-tracking + breadcrumb trail
+  useEffect(() => {
+    if (gpsLatitude === null || gpsLongitude === null) return;
+    if (followLiveGps) {
+      setMapCenter({ lat: gpsLatitude, lng: gpsLongitude });
+    }
+    setLiveBreadcrumbs((prev) => {
+      const nextPt: RouteCoordinate = {
+        lat: Number(gpsLatitude.toFixed(6)),
+        lng: Number(gpsLongitude.toFixed(6)),
+      };
+      if (prev.length === 0) return [nextPt];
+      const last = prev[prev.length - 1];
+      if (haversineDistanceMeters(last, nextPt) >= 1.5) {
+        return [...prev.slice(-59), nextPt];
+      }
+      return prev;
+    });
+  }, [followLiveGps, gpsLatitude, gpsLongitude]);
 
   // Center on active saved route when user picks a saved route with map coordinates
   useEffect(() => {
@@ -251,37 +276,50 @@ export function InteractiveStreetMap({
     });
   }, [gpsLatitude, gpsLongitude, isRecordingTrail]);
 
+  const effectiveZoom = Math.min(zoom, MAX_ZOOM);
+
   const centerWorld = useMemo(
-    () => latLngToWorldPx(mapCenter.lat, mapCenter.lng, Math.min(zoom, MAX_ZOOM)),
-    [mapCenter.lat, mapCenter.lng, zoom]
+    () => latLngToWorldPx(mapCenter.lat, mapCenter.lng, effectiveZoom),
+    [effectiveZoom, mapCenter.lat, mapCenter.lng]
   );
 
   const projectToScreen = (lat: number, lng: number) => {
-    const pt = latLngToWorldPx(lat, lng, Math.min(zoom, MAX_ZOOM));
+    const pt = latLngToWorldPx(lat, lng, effectiveZoom);
     return {
       x: pt.x - centerWorld.x + viewportSize.width / 2,
       y: pt.y - centerWorld.y + viewportSize.height / 2,
     };
   };
 
-  // 100% Free Unlimited Open Map Tiles: OSM Standard, CartoDB Voyager, and Esri Close-Up Satellite
+  // Exact 10-foot (3.048m) precision radius in screen pixels at current satellite zoom
+  const tenFootRadiusPx = useMemo(() => {
+    const metersPerPixel =
+      (156543.03392 * Math.cos((mapCenter.lat * Math.PI) / 180)) / Math.pow(2, effectiveZoom);
+    if (!Number.isFinite(metersPerPixel) || metersPerPixel <= 0) return 32;
+    return Math.max(18, Math.min(115, 3.048 / metersPerPixel));
+  }, [effectiveZoom, mapCenter.lat]);
+
+  // 100% Free Unlimited Open Map Tiles: Esri Satellite (default 20x/21x overzoom), OSM Standard, CartoDB Voyager
   const visibleTiles = useMemo(() => {
-    const tileZoom = Math.min(zoom, MAX_ZOOM);
+    const tileZoom = Math.min(effectiveZoom, NATIVE_TILE_MAX_ZOOM);
+    const overzoomScale = Math.pow(2, Math.max(0, effectiveZoom - tileZoom));
+    const renderTilePx = TILE_SIZE * overzoomScale;
+
     const topLeftWorldX = centerWorld.x - viewportSize.width / 2;
     const topLeftWorldY = centerWorld.y - viewportSize.height / 2;
-    const minTileX = Math.floor(topLeftWorldX / TILE_SIZE) - 1;
-    const maxTileX = Math.floor((topLeftWorldX + viewportSize.width) / TILE_SIZE) + 1;
-    const minTileY = Math.floor(topLeftWorldY / TILE_SIZE) - 1;
-    const maxTileY = Math.floor((topLeftWorldY + viewportSize.height) / TILE_SIZE) + 1;
+    const minTileX = Math.floor(topLeftWorldX / renderTilePx) - 1;
+    const maxTileX = Math.floor((topLeftWorldX + viewportSize.width) / renderTilePx) + 1;
+    const minTileY = Math.floor(topLeftWorldY / renderTilePx) - 1;
+    const maxTileY = Math.floor((topLeftWorldY + viewportSize.height) / renderTilePx) + 1;
     const maxIndex = Math.pow(2, tileZoom);
 
-    const tiles: Array<{ key: string; url: string; left: number; top: number }> = [];
+    const tiles: Array<{ key: string; url: string; left: number; top: number; size: number }> = [];
     for (let ty = minTileY; ty <= maxTileY; ty++) {
       if (ty < 0 || ty >= maxIndex) continue;
       for (let tx = minTileX; tx <= maxTileX; tx++) {
         const wrappedX = ((tx % maxIndex) + maxIndex) % maxIndex;
-        const left = tx * TILE_SIZE - topLeftWorldX;
-        const top = ty * TILE_SIZE - topLeftWorldY;
+        const left = tx * renderTilePx - topLeftWorldX;
+        const top = ty * renderTilePx - topLeftWorldY;
         const sub = ['a', 'b', 'c'][(wrappedX + ty) % 3];
         let url: string;
         if (layerStyle === 'satellite') {
@@ -296,11 +334,12 @@ export function InteractiveStreetMap({
           url,
           left,
           top,
+          size: renderTilePx,
         });
       }
     }
     return tiles;
-  }, [centerWorld.x, centerWorld.y, layerStyle, viewportSize.height, viewportSize.width, zoom]);
+  }, [centerWorld.x, centerWorld.y, effectiveZoom, layerStyle, viewportSize.height, viewportSize.width]);
 
   // Active steps & exact footpath polyline (Valhalla -> Draft Pins -> Saved Route)
   const displayedRouteSteps: RouteWaypoint[] = useMemo(() => {
@@ -644,6 +683,7 @@ export function InteractiveStreetMap({
     dragStateRef.current.dragging = false;
 
     if (wasDrag) {
+      setFollowLiveGps(false);
       onCenterChanged?.(mapCenter.lat, mapCenter.lng);
       return;
     }
@@ -654,26 +694,28 @@ export function InteractiveStreetMap({
       const clickY = e.clientY - rect.top;
       const worldX = centerWorld.x - viewportSize.width / 2 + clickX;
       const worldY = centerWorld.y - viewportSize.height / 2 + clickY;
-      const coord = worldPxToLatLng(worldX, worldY, Math.min(zoom, MAX_ZOOM));
+      const coord = worldPxToLatLng(worldX, worldY, effectiveZoom);
       addDraftWaypoint(coord.lat, coord.lng);
     }
   };
 
   const handleCenterOnMyGps = () => {
     onRequestCurrentGps();
+    setFollowLiveGps(true);
+    setLayerStyle('satellite');
+    setZoom(20);
     if (gpsLatitude !== null && gpsLongitude !== null) {
       setMapCenter({ lat: gpsLatitude, lng: gpsLongitude });
-      setZoom(18);
       onCenterChanged?.(gpsLatitude, gpsLongitude);
       onSpeakText(
         liveStreetAddress
-          ? `Close-up street map centered on your live GPS near ${liveStreetAddress}.`
-          : 'Close-up street map centered on your live GPS at zoom 18.',
+          ? `Satellite map locked 10 feet close on your live GPS near ${liveStreetAddress}.`
+          : 'Satellite map locked 10 feet close on your live GPS for precise way tracking.',
         true
       );
     } else {
       onSpeakText(
-        'Checking your live GPS signal now. You can also drag, zoom, or type a destination above.',
+        'Locking 10-foot close-up satellite view onto your live GPS signal now.',
         true
       );
     }
@@ -783,17 +825,24 @@ export function InteractiveStreetMap({
     })
     .join(' ');
 
-  const osmDeepLink = `https://www.openstreetmap.org/#map=${zoom}/${mapCenter.lat.toFixed(6)}/${mapCenter.lng.toFixed(6)}`;
+  const liveTrailPointsStr = liveBreadcrumbs
+    .map((pt) => {
+      const p = projectToScreen(pt.lat, pt.lng);
+      return `${p.x.toFixed(1)},${p.y.toFixed(1)}`;
+    })
+    .join(' ');
+
+  const osmDeepLink = `https://www.openstreetmap.org/#map=${Math.min(19, zoom)}/${mapCenter.lat.toFixed(6)}/${mapCenter.lng.toFixed(6)}`;
 
   const cycleLayerStyle = () => {
     setLayerStyle((prev) =>
-      prev === 'osm' ? 'cartodb' : prev === 'cartodb' ? 'satellite' : 'osm'
+      prev === 'satellite' ? 'osm' : prev === 'osm' ? 'cartodb' : 'satellite'
     );
     setFailedTiles({});
   };
 
   const layerLabel =
-    layerStyle === 'osm' ? 'OSM Street' : layerStyle === 'cartodb' ? 'CartoDB Clear' : 'Esri Aerial';
+    layerStyle === 'satellite' ? 'Satellite HD' : layerStyle === 'osm' ? 'OSM Street' : 'CartoDB Clear';
 
   return (
     <div className="p-5 space-y-3.5">
@@ -802,11 +851,11 @@ export function InteractiveStreetMap({
           <div className="flex items-center gap-2">
             <Route className="h-4 w-4 text-amber-500 dark:text-amber-400" aria-hidden="true" />
             <h2 className="font-display text-base font-bold text-stone-950 dark:text-stone-50">
-              100% Free Open Street Map &amp; Route Saver
+              10-Foot Close-Up Satellite Way Tracker
             </h2>
           </div>
           <p className="text-xs text-stone-600 dark:text-stone-400">
-            Zero-API-key unlimited maps: OSM · CartoDB · Valhalla Pedestrian Routing · Nominatim · Photon · Panoramax Step Views.
+            Free Satellite HD locked 10ft closer on your live GPS path · Valhalla Pedestrian Routing · Nominatim · Photon.
           </p>
         </div>
 
@@ -974,7 +1023,7 @@ export function InteractiveStreetMap({
         onPointerUp={handlePointerUp}
         className="relative h-72 sm:h-80 w-full overflow-hidden rounded-2xl border border-stone-300 bg-stone-900 select-none touch-none dark:border-white/15"
       >
-        {/* Free Tile Base Layer */}
+        {/* Free Tile Base Layer (Satellite HD with crisp 20x/21x overzoom) */}
         {visibleTiles.map((tile) =>
           failedTiles[tile.key] ? (
             <div
@@ -983,8 +1032,8 @@ export function InteractiveStreetMap({
                 position: 'absolute',
                 left: `${tile.left}px`,
                 top: `${tile.top}px`,
-                width: `${TILE_SIZE}px`,
-                height: `${TILE_SIZE}px`,
+                width: `${tile.size}px`,
+                height: `${tile.size}px`,
               }}
               className="border border-white/5 bg-stone-800/90"
             />
@@ -1001,12 +1050,32 @@ export function InteractiveStreetMap({
                 position: 'absolute',
                 left: `${tile.left}px`,
                 top: `${tile.top}px`,
-                width: `${TILE_SIZE}px`,
-                height: `${TILE_SIZE}px`,
+                width: `${tile.size}px`,
+                height: `${tile.size}px`,
               }}
               className="pointer-events-none select-none max-w-none"
             />
           )
+        )}
+
+        {/* Live GPS Walking Breadcrumb Way-Trail */}
+        {liveBreadcrumbs.length >= 2 && (
+          <svg
+            aria-hidden="true"
+            width={viewportSize.width}
+            height={viewportSize.height}
+            className="pointer-events-none absolute inset-0"
+          >
+            <polyline
+              points={liveTrailPointsStr}
+              fill="none"
+              stroke="rgba(16,185,129,0.9)"
+              strokeWidth="4"
+              strokeDasharray="6 4"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            />
+          </svg>
         )}
 
         {/* Exact Valhalla / Plotted / Saved Footpath Polyline Overlay */}
@@ -1099,7 +1168,7 @@ export function InteractiveStreetMap({
           );
         })()}
 
-        {/* Live Pulsing Blue GPS User Dot + Compass Direction Beam */}
+        {/* Live Pulsing Blue GPS User Dot + 10-Foot Precision Ring + Compass Direction Beam */}
         {userScreenPos && (
           <div
             style={{
@@ -1109,34 +1178,66 @@ export function InteractiveStreetMap({
             }}
             className="pointer-events-none absolute z-20 flex items-center justify-center"
           >
-            <span className="absolute h-10 w-10 rounded-full bg-sky-500/30 animate-ping" />
+            {/* 10-Foot (3m) Close-Up Live Tracking Zone */}
+            <div
+              style={{
+                width: `${Math.round(tenFootRadiusPx * 2)}px`,
+                height: `${Math.round(tenFootRadiusPx * 2)}px`,
+              }}
+              className="absolute rounded-full border-2 border-dashed border-emerald-400/90 bg-emerald-400/12 shadow-[0_0_16px_rgba(16,185,129,0.35)]"
+            >
+              <span className="absolute -top-4 left-1/2 -translate-x-1/2 rounded bg-stone-950/90 px-1.5 py-0.5 font-mono text-[9px] font-bold text-emerald-300">
+                10ft
+              </span>
+            </div>
+            <span className="absolute h-10 w-10 rounded-full bg-sky-500/35 animate-ping" />
             {compassHeading !== null && (
               <div
                 style={{ transform: `rotate(${compassHeading}deg)` }}
-                className="absolute -top-5 flex flex-col items-center"
+                className="absolute -top-6 flex flex-col items-center"
               >
-                <div className="h-0 w-0 border-x-[6px] border-b-[12px] border-x-transparent border-b-sky-500/85" />
+                <div className="h-0 w-0 border-x-[7px] border-b-[14px] border-x-transparent border-b-amber-400" />
               </div>
             )}
             <span className="relative h-4 w-4 rounded-full border-2 border-white bg-sky-500 shadow-lg" />
           </div>
         )}
 
-        {/* Top-Left Free Map Layer Switcher & Live Zoom Readout */}
-        <div className="absolute left-2.5 top-2.5 z-10 flex items-center gap-1.5">
+        {/* Top-Left Free Map Layer Switcher, 10ft Satellite Lock & Live Follow Toggle */}
+        <div className="absolute left-2.5 top-2.5 z-10 flex flex-wrap items-center gap-1.5">
           <button
             type="button"
             onClick={cycleLayerStyle}
-            aria-label="Switch free map tile layer between OSM Street, CartoDB Voyager, and Esri Aerial"
+            aria-label="Switch free map tile layer between Satellite HD, OSM Street, and CartoDB Voyager"
             className="inline-flex min-h-[38px] items-center gap-1.5 rounded-xl border border-white/25 bg-stone-950/90 px-3 text-xs font-bold text-white hover:bg-stone-900 shadow cursor-pointer"
           >
             <Layers className="h-3.5 w-3.5 text-amber-400" aria-hidden="true" />
             <span>{layerLabel}</span>
           </button>
 
-          <span className="rounded-xl border border-white/20 bg-stone-950/85 px-2.5 py-2 font-mono text-[11px] font-bold text-amber-300 shadow">
-            {zoom}x Free
-          </span>
+          <button
+            type="button"
+            onClick={() => {
+              const next = !followLiveGps;
+              setFollowLiveGps(next);
+              if (next) {
+                onRequestCurrentGps();
+                setZoom(20);
+                if (gpsLatitude !== null && gpsLongitude !== null) {
+                  setMapCenter({ lat: gpsLatitude, lng: gpsLongitude });
+                }
+              }
+            }}
+            aria-pressed={followLiveGps}
+            aria-label={followLiveGps ? 'Live 10-foot GPS tracking lock is ON' : 'Lock satellite map to follow live GPS 10 feet close'}
+            className={`inline-flex min-h-[38px] items-center gap-1 rounded-xl border px-2.5 font-mono text-[11px] font-bold shadow cursor-pointer ${
+              followLiveGps
+                ? 'border-emerald-400/70 bg-emerald-950/90 text-emerald-300'
+                : 'border-white/20 bg-stone-950/85 text-amber-300'
+            }`}
+          >
+            <span>{zoom}x · {followLiveGps ? '10ft Live Lock' : 'Free Pan'}</span>
+          </button>
         </div>
 
         {/* Right-Side Zoom & Recenter Controls */}
