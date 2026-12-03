@@ -588,8 +588,14 @@ export function InteractiveStreetMap({
     try {
       const res = await fetch(`/api/maps/geocode?lat=${lat}&lng=${lng}`);
       if (res.ok) {
-        const data = (await res.json()) as { displayName?: string; road?: string };
-        const street = data.displayName || data.road || `${lat.toFixed(5)}, ${lng.toFixed(5)}`;
+        const data = (await res.json()) as {
+          label?: string;
+          fullAddress?: string;
+          displayName?: string;
+          road?: string;
+        };
+        const street =
+          data.label || data.fullAddress || data.displayName || data.road || `${lat.toFixed(5)}, ${lng.toFixed(5)}`;
         setOriginInput(street);
         setSelectedOriginCoord({ lat, lng });
         setMapCenter({ lat, lng });

@@ -2113,6 +2113,9 @@ async function startServer() {
         activeSection = 'guidance',
         cameraMode = 'sample',
         headingDegrees = null,
+        latitude = null,
+        longitude = null,
+        liveStreetAddress = null,
         language: requestedLanguage,
         model: requestedModel,
         autoFailover = true,
@@ -2138,6 +2141,11 @@ async function startServer() {
         activeSection,
         cameraMode,
         headingDegrees: headingDegrees ?? 'unknown',
+        liveGps:
+          typeof latitude === 'number' && typeof longitude === 'number'
+            ? { lat: Number(latitude.toFixed(5)), lng: Number(longitude.toFixed(5)) }
+            : 'acquiring',
+        liveStreetAddress: liveStreetAddress || 'unknown',
         savedPlaces: Array.isArray(savedPlacesSummary) ? savedPlacesSummary.slice(0, 10) : [],
         savedRoutes: Array.isArray(savedRoutesSummary) ? savedRoutesSummary.slice(0, 8) : [],
       });

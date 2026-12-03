@@ -104,7 +104,9 @@ export function StepStreetViewCard({
           imageUrl?: string | null;
           viewerUrl?: string | null;
           attribution?: string;
+          credit?: string;
           captureDate?: string | null;
+          date?: string | null;
         }) => {
           if (cancelled) return;
           setPhotoState({
@@ -113,8 +115,8 @@ export function StepStreetViewCard({
             source: data.source || 'satellite-intersection',
             imageUrl: data.imageUrl || null,
             viewerUrl: data.viewerUrl || null,
-            attribution: data.attribution || 'Open Street Imagery (Free)',
-            captureDate: data.captureDate || null,
+            attribution: data.credit || data.attribution || 'Open Street Imagery (Free)',
+            captureDate: data.date || data.captureDate || null,
           });
         }
       )
