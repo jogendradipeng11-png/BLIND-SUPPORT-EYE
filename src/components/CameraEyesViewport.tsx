@@ -4,6 +4,7 @@ import {
   Compass,
   ImagePlus,
   RefreshCw,
+  Volume2,
 } from 'lucide-react';
 import type {
   CalibrationState,
@@ -33,6 +34,7 @@ interface CameraEyesViewportProps {
   onSelectSampleScene: (scene: SampleCameraScene) => void;
   onUploadImage: (file: File) => void;
   onDoubleTapRecalibrate: () => void;
+  onReplayAnswer?: () => void;
 }
 
 function formatBearing(deg: number | null, fallback: number): string {
@@ -62,6 +64,7 @@ export function CameraEyesViewport({
   onSelectSampleScene,
   onUploadImage,
   onDoubleTapRecalibrate,
+  onReplayAnswer,
 }: CameraEyesViewportProps) {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const lastTapRef = useRef<number>(0);
@@ -289,23 +292,56 @@ export function CameraEyesViewport({
         </div>
       </div>
 
-      {/* Live Walk-Forward Instant Identification Banner (Outside lens so camera stays unobstructed) */}
+      {/* Live Walk-Forward Instant Identification, Objects & Route Suggestion Banner */}
       {analysis && (
         <div
           role="status"
           aria-live="polite"
-          className={`flex items-center justify-between gap-3 rounded-xl border px-3.5 py-2.5 text-xs sm:text-sm font-bold ${
+          className={`space-y-1.5 rounded-xl border px-3.5 py-2.5 text-xs sm:text-sm ${
             analysis.urgencyLevel === 'danger'
-              ? 'border-red-500/60 bg-red-600/12 text-red-800 dark:text-red-200'
+              ? 'border-red-500/60 bg-red-600/12 text-red-900 dark:text-red-100'
               : analysis.urgencyLevel === 'caution'
-                ? 'border-amber-400/65 bg-amber-400/14 text-amber-950 dark:text-amber-200'
-                : 'border-emerald-500/55 bg-emerald-500/12 text-emerald-950 dark:text-emerald-200'
+                ? 'border-amber-400/65 bg-amber-400/14 text-amber-950 dark:text-amber-100'
+                : 'border-emerald-500/55 bg-emerald-500/12 text-emerald-950 dark:text-emerald-100'
           }`}
         >
-          <span className="truncate">{analysis.urgentAlert}</span>
-          <span className="shrink-0 font-mono text-[11px] uppercase tracking-wide opacity-90">
-            {analysis.safestPathDirection.replace(/_/g, ' ')}
-          </span>
+          <div className="flex items-center justify-between gap-2">
+            <span className="font-bold leading-snug">{analysis.urgentAlert}</span>
+            <div className="flex shrink-0 items-center gap-2">
+              <span className="font-mono text-[11px] font-bold uppercase tracking-wide opacity-90">
+                {analysis.safestPathDirection.replace(/_/g, ' ')}
+              </span>
+              {onReplayAnswer && (
+                <button
+                  type="button"
+                  data-instant-action="true"
+                  onClick={onReplayAnswer}
+                  aria-label="Replay identified objects and suggested walking route aloud"
+                  className="inline-flex min-h-[32px] items-center gap-1 rounded-lg bg-stone-950/85 px-2.5 text-[11px] font-bold text-amber-300 hover:bg-stone-900 cursor-pointer"
+                >
+                  <Volume2 className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>Replay</span>
+                </button>
+              )}
+            </div>
+          </div>
+
+          {analysis.visibleObjects.length > 0 && (
+            <p className="text-[11px] sm:text-xs font-medium opacity-90">
+              <span className="font-bold">Objects:</span>{' '}
+              {analysis.visibleObjects
+                .slice(0, 4)
+                .map((o) => o.name)
+                .join(' · ')}
+            </p>
+          )}
+
+          {analysis.safestPathInstruction &&
+            analysis.safestPathInstruction.toLowerCase() !== analysis.urgentAlert.toLowerCase() && (
+              <p className="text-[11px] sm:text-xs font-semibold">
+                <span className="font-bold">Route:</span> {analysis.safestPathInstruction}
+              </p>
+            )}
         </div>
       )}
 

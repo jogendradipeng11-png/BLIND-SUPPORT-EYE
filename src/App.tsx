@@ -269,6 +269,9 @@ export default function App() {
   const lastSpokenAlertRef = useRef('');
   const lastAutoSpokenKeyRef = useRef('');
   const lastAutoSpokenAtRef = useRef(0);
+  const runSpatialScanRef = useRef<
+    ((options?: { recalibrated?: boolean; manualTrigger?: boolean; forceOffline?: boolean; forceSpeak?: boolean }) => Promise<void>) | null
+  >(null);
   const [liveScanTicks, setLiveScanTicks] = useState(0);
 
   const clearRestartListenTimer = useCallback(() => {
@@ -322,6 +325,7 @@ export default function App() {
       options?: {
         urgent?: boolean;
         preferInstantLocal?: boolean;
+        forceLiveSpeak?: boolean;
         logType?: GuidanceLogEntry['type'];
         urgency?: VisionAnalysisResult['urgencyLevel'];
         overrideLangCode?: string;
@@ -334,14 +338,18 @@ export default function App() {
         lastSpokenAlertRef.current = text;
       } else {
         setPoliteAnnouncement(text);
+        lastSpokenAlertRef.current = text;
       }
       if (options?.logType) {
         appendLog(options.logType, text, options.urgency);
       }
-      // If Real-Time Live Jarvis is connected, forward non-reflex system cues into Live Jarvis so voices never overlap
+      // If Real-Time Live Jarvis is connected, forward scan/urgent cues into Live Jarvis so voices never collide
       if (liveJarvisActiveRef.current && !options?.preferInstantLocal) {
-        if (urgent) {
-          geminiLiveJarvis.sendContextUpdate(`Important live update to tell the user briefly: ${text}`);
+        if (urgent || options?.forceLiveSpeak) {
+          geminiLiveJarvis.sendContextUpdate(
+            `Tell the user this fast live scan result right now in 1 short sentence: ${text}`,
+            true
+          );
         }
         return;
       }
@@ -726,12 +734,16 @@ export default function App() {
         setCameraMode('live');
         setFacingMode(requestedFacing);
         resetOfflineMotionBaseline();
-        // Automatically start every-1-second continuous camera watch so the user gets immediate walk-forward awareness
+        // Automatically start every-1-second continuous camera watch AND fire first scan immediately
         setIsGuidanceActive(true);
+        lastAutoSpokenKeyRef.current = '';
         speakMessage(
-          `Live ${requestedFacing === 'environment' ? 'rear' : 'front'} camera active with every-second scan watch. Walking awareness is on.`,
+          `Live ${requestedFacing === 'environment' ? 'rear' : 'front'} camera active. Scanning objects and route now.`,
           { urgent: true, preferInstantLocal: true, logType: 'system' }
         );
+        window.setTimeout(() => {
+          void runSpatialScanRef.current?.({ manualTrigger: false, forceSpeak: true });
+        }, 280);
       } catch {
         const msg =
           'Camera permission was declined or no camera was detected. You can continue using test scenes or upload a photo.';
@@ -1049,22 +1061,24 @@ export default function App() {
     [activeMemoryId, memories, speakMessage]
   );
 
-  // Core spatial scan handler (Online Free Gemini Vision OR Offline Local Vision)
+  // Core spatial scan handler (Ultra-Fast ~1s Gemini Fast-Scan + Route Suggestion OR Instant Offline Local Vision)
   const runSpatialScan = useCallback(
     async (
       options: {
         recalibrated?: boolean;
         manualTrigger?: boolean;
         forceOffline?: boolean;
+        forceSpeak?: boolean;
       } = {}
     ) => {
       if (scanningLockRef.current) return;
-      // Fast-lane 512px capture for near-instant hazard detection!
+      // Fast-lane 416px JPEG capture (~14KB) for sub-second object + route recognition!
       const frame = captureCurrentFrame(true);
       if (!frame) {
         if (options.manualTrigger) {
           speakMessage('Camera frame is still loading. Please try scanning again in a moment.', {
             urgent: true,
+            preferInstantLocal: true,
           });
         }
         return;
@@ -1076,6 +1090,7 @@ export default function App() {
 
       const useOffline = options.forceOffline ?? offlineMode;
       const activeRoute = savedRoutes.find((r) => r.id === activeRouteId) ?? null;
+      const activeStep = activeRoute?.steps[activeStepIndex] ?? null;
 
       try {
         let result: VisionAnalysisResult;
@@ -1098,20 +1113,11 @@ export default function App() {
             setActiveMemoryId(localMatch.record.id);
           }
         } else {
-          const isAutoFastScan = !options.manualTrigger && audioSettings.autoScanIntervalSec <= 1;
-          const compactMemory = isAutoFastScan
-            ? []
-            : memories.slice(0, 10).map((m) => ({
-                name: m.name,
-                environment: m.environment,
-                objects: m.recognizedObjects.slice(0, 4),
-              }));
-
-          // Fast timeout (2.4s) so lean 1s Gemini fastScan completes reliably while 450ms on-device guard protects every frame!
+          // ALWAYS use fastScan lean schema (~0.9-1.4s) so BOTH manual Scan Path and 1s Live Camera reply fast!
           const controller = new AbortController();
           const safetyTimer = window.setTimeout(
             () => controller.abort(),
-            isAutoFastScan ? 2400 : 2800
+            options.manualTrigger ? 2600 : 2200
           );
           let res: Response;
           try {
@@ -1122,17 +1128,19 @@ export default function App() {
               body: JSON.stringify({
                 imageBase64: frame.dataUrl,
                 mimeType: 'image/jpeg',
-                destination,
+                destination:
+                  destination ||
+                  (activeStep ? `Step: ${activeStep.instruction}` : ''),
                 headingDegrees: calibration.compassHeading ?? calibration.referenceBearing,
                 latitude: calibration.gpsLatitude,
                 longitude: calibration.gpsLongitude,
                 liveStreetAddress: calibration.liveStreetAddress,
                 recalibrated: Boolean(options.recalibrated),
-                fastScan: isAutoFastScan,
+                fastScan: true,
                 model: audioSettings.cloudVisionModel,
                 autoFailover: audioSettings.autoQuotaFailover,
                 language: activeLanguage.name,
-                savedPlacesSummary: compactMemory,
+                savedPlacesSummary: [],
               }),
             });
           } finally {
@@ -1145,6 +1153,14 @@ export default function App() {
           }
           result = (await res.json()) as VisionAnalysisResult;
           void fetchModelRuntimeStatus();
+        }
+
+        // Enrich route suggestion with active GPS route step if loaded
+        if (activeStep && result.safestPathInstruction && !result.safestPathInstruction.toLowerCase().includes('step')) {
+          result = {
+            ...result,
+            destinationProgress: `Route step ${activeStepIndex + 1}: ${activeStep.instruction}`,
+          };
         }
 
         setAnalysis(result);
@@ -1168,7 +1184,6 @@ export default function App() {
               persistLocationMemories(updated);
             }
           } else {
-            // Auto-save continuous visit spot snapshot quietly
             const visual = extractVisualSignature(frame.canvas);
             const autoLabel =
               destination.trim()
@@ -1213,37 +1228,40 @@ export default function App() {
             primaryHazard.severity,
             audioSettings
           );
-        } else if (options.manualTrigger) {
+        } else if (options.manualTrigger || options.forceSpeak) {
           audioEngine.playClearPathChime(audioSettings.spatialEarcons);
         }
 
         const isHazard = result.urgencyLevel !== 'clear';
-        let spoken = result.urgentAlert;
-        if (options.manualTrigger) {
-          const turnPart = result.directionalTurnCue ? ` ${result.directionalTurnCue}` : '';
-          const matchPart = result.matchedMemoryName
-            ? ` Recognized saved location: ${result.matchedMemoryName}.`
+        const objectNames = result.visibleObjects
+          .slice(0, 3)
+          .map((o) => o.name)
+          .filter(Boolean);
+        const routeLine =
+          result.safestPathInstruction &&
+          result.safestPathInstruction.toLowerCase() !== result.urgentAlert.toLowerCase()
+            ? ` Route: ${result.safestPathInstruction}`
             : '';
-          spoken = `${result.urgentAlert}${turnPart}${matchPart} ${result.safestPathInstruction}`;
-          if (audioSettings.announceAllObjectsOnScan && result.visibleObjects.length > 0) {
-            const objSnippet = result.visibleObjects
-              .slice(0, 5)
-              .map((o) => `${o.name} (${o.clockPosition})`)
-              .join(', ');
-            spoken += ` ${objSnippet}.`;
-          }
-          lastAutoSpokenKeyRef.current = `${result.urgencyLevel}:${result.safestPathDirection}:${result.urgentAlert.toLowerCase()}`;
+
+        if (options.manualTrigger || options.forceSpeak) {
+          const objLead =
+            objectNames.length > 0 &&
+            !result.urgentAlert.toLowerCase().includes(objectNames[0].toLowerCase().split(' ')[0])
+              ? `Objects: ${objectNames.join(', ')}. `
+              : '';
+          const spoken = `${objLead}${result.urgentAlert}${routeLine}`.trim();
+          lastAutoSpokenKeyRef.current = `${result.urgencyLevel}:${result.safestPathDirection}:${objectNames[0] || 'clear'}`;
           lastAutoSpokenAtRef.current = Date.now();
           speakMessage(spoken, {
-            urgent: isHazard,
+            urgent: true,
+            preferInstantLocal: !liveJarvisActiveRef.current,
+            forceLiveSpeak: true,
             logType: 'alert',
             urgency: result.urgencyLevel,
           });
         } else {
-          // Smart Every-1-Second Walk-Forward Speech Replay:
-          // - Immediately speaks ANY danger, new obstacle, or direction change (zero lag!)
-          // - Speaks "clear ahead" when path clears, then calmly re-confirms every 4s without cutting itself off
-          const topObjName = primaryHazard?.name || result.visibleObjects[0]?.name || 'clear';
+          // Fast Every-1-Second Walk-Forward Speech Replay (Objects + Suggested Route):
+          const topObjName = primaryHazard?.name || objectNames[0] || 'clear';
           const sceneKey = `${result.urgencyLevel}:${result.safestPathDirection}:${topObjName.toLowerCase()}`;
           const now = Date.now();
           const sceneChanged = sceneKey !== lastAutoSpokenKeyRef.current;
@@ -1252,10 +1270,10 @@ export default function App() {
 
           const shouldSpeakNow =
             result.urgencyLevel === 'danger'
-              ? sceneChanged || elapsed >= 1500
+              ? sceneChanged || elapsed >= 1400
               : sceneChanged
                 ? !currentlySpeaking || isHazard
-                : elapsed >= (isHazard ? 2400 : 4000) && !currentlySpeaking;
+                : elapsed >= (isHazard ? 2200 : 3500) && !currentlySpeaking;
 
           if (shouldSpeakNow) {
             lastAutoSpokenKeyRef.current = sceneKey;
@@ -1263,9 +1281,11 @@ export default function App() {
             if (!primaryHazard && sceneChanged) {
               audioEngine.playClearPathChime(audioSettings.spatialEarcons);
             }
-            speakMessage(spoken, {
+            const fastSpoken = `${result.urgentAlert}${routeLine}`.trim();
+            speakMessage(fastSpoken, {
               urgent: result.urgencyLevel === 'danger' || sceneChanged,
-              preferInstantLocal: audioSettings.autoScanIntervalSec <= 1 || isHazard,
+              preferInstantLocal: !liveJarvisActiveRef.current,
+              forceLiveSpeak: sceneChanged || isHazard,
               logType: 'alert',
               urgency: result.urgencyLevel,
             });
@@ -1296,18 +1316,18 @@ export default function App() {
         const localKey = `${localFallback.urgencyLevel}:${localFallback.safestPathDirection}:${primaryHazard?.name || 'clear'}`;
         if (
           options.manualTrigger ||
+          options.forceSpeak ||
           localKey !== lastAutoSpokenKeyRef.current ||
-          now - lastAutoSpokenAtRef.current >= (localIsHazard ? 2000 : 4000)
+          now - lastAutoSpokenAtRef.current >= (localIsHazard ? 1800 : 3500)
         ) {
           lastAutoSpokenKeyRef.current = localKey;
           lastAutoSpokenAtRef.current = now;
           speakMessage(
-            options.manualTrigger
-              ? `Instant local scan: ${localFallback.urgentAlert} ${localFallback.safestPathInstruction}`
-              : localFallback.urgentAlert,
+            `${localFallback.urgentAlert} Route: ${localFallback.safestPathInstruction}`,
             {
-              urgent: localIsHazard || Boolean(options.manualTrigger),
+              urgent: true,
               preferInstantLocal: true,
+              forceLiveSpeak: true,
               logType: 'alert',
               urgency: localFallback.urgencyLevel,
             }
@@ -1827,14 +1847,19 @@ export default function App() {
     speakMessage,
   ]);
 
-  // Continuous live guidance interval when Guidance is active
+  // Keep latest runSpatialScan in a ref so GPS/compass updates NEVER reset the 1-second scan timer!
+  useEffect(() => {
+    runSpatialScanRef.current = runSpatialScan;
+  }, [runSpatialScan]);
+
+  // Continuous live guidance interval when Guidance is active (rock-solid every 1s tick, never reset by GPS!)
   useEffect(() => {
     if (!isGuidanceActive || audioSettings.autoScanIntervalSec <= 0) return;
     const id = window.setInterval(() => {
-      void runSpatialScan({ manualTrigger: false });
+      void runSpatialScanRef.current?.({ manualTrigger: false });
     }, audioSettings.autoScanIntervalSec * 1000);
     return () => window.clearInterval(id);
-  }, [isGuidanceActive, audioSettings.autoScanIntervalSec, runSpatialScan]);
+  }, [isGuidanceActive, audioSettings.autoScanIntervalSec]);
 
   // STAGE 1: Faster-Than-Fast 450ms On-Device Blind Safety Reflex Guard (< 40ms zero-network-wait!)
   // Fires instant haptic + directional stereo earcon + ultra-short warning if a close center hazard appears!
@@ -3857,6 +3882,27 @@ export default function App() {
               onSelectSampleScene={handleSelectSampleScene}
               onUploadImage={handleUploadImage}
               onDoubleTapRecalibrate={handleRecalibrate}
+              onReplayAnswer={() => {
+                if (!analysis) {
+                  void runSpatialScan({ manualTrigger: true });
+                  return;
+                }
+                const objs = analysis.visibleObjects
+                  .slice(0, 3)
+                  .map((o) => o.name)
+                  .filter(Boolean);
+                const objPart = objs.length > 0 ? `Objects: ${objs.join(', ')}. ` : '';
+                const routePart =
+                  analysis.safestPathInstruction &&
+                  analysis.safestPathInstruction.toLowerCase() !== analysis.urgentAlert.toLowerCase()
+                    ? ` Route: ${analysis.safestPathInstruction}`
+                    : '';
+                speakMessage(`${objPart}${analysis.urgentAlert}${routePart}`.trim(), {
+                  urgent: true,
+                  preferInstantLocal: !liveJarvisActiveRef.current,
+                  forceLiveSpeak: true,
+                });
+              }}
             />
 
             <GuidanceControlsBar

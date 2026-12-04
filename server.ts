@@ -866,17 +866,25 @@ async function startServer() {
         .join(' ');
 
       const systemInstruction = fastScan
-        ? `You are ClearWay Jarvis running in LIVE 1-SECOND CAMERA WALKING WATCH for a blind person. Speak strictly in ${languageName}. Be ULTRA-FAST and concise: urgentAlert MUST be 4 to 10 words naming the immediate obstacle or clear path + exact walk-forward action (e.g., "Clear ahead, walk forward", "Chair 4 feet ahead — step slightly left", "Stairs down ahead — pause now", "Person approaching at 1 o'clock — keep left"). Report at most 3 nearest obstacles and 4 key visible objects. Never invent objects not visible.`
-        : `You are ClearWay Jarvis, a calm, intelligent, attentive personal mobility AI companion for blind and visually impaired people, working seamlessly both indoors (rooms, furniture, doorways, stairs) and outdoors (sidewalks, crosswalks, bollards, traffic). Speak EVERY user-facing text field strictly in ${languageName}. Always give crystal-clear spatial object recognition ("On your left is..., ahead is..., on your right is...") and direct actionable turn instructions ("Turn left here", "Step slightly right", "Walk 3 steps straight"). Keep urgentAlert crisp and fast for immediate on-the-go adjustments. Never invent objects not visible in the frame.`;
+        ? `You are ClearWay Jarvis running ULTRA-FAST LIVE CAMERA SCAN & ROUTE GUIDANCE for a blind person. Speak strictly in ${languageName}. Be FAST, DIRECT, and COMPLETE:
+1. Identify the 1 to 4 most important visible objects/obstacles/landmarks with direction (left, ahead, right) and approximate distance.
+2. Give a clear, actionable suggestedRoute explaining the exact safe path to walk forward (e.g., "Step 2 feet left around the chair, then walk straight toward the doorway" or "Path is open; walk straight ahead along the sidewalk").
+3. urgentAlert MUST be one crisp spoken sentence combining what is identified + the exact route to take right now (max 18 words). Never invent unseen objects.`
+        : `You are ClearWay Jarvis, a calm, intelligent, attentive personal mobility AI companion for blind and visually impaired people, working seamlessly both indoors (rooms, furniture, doorways, stairs) and outdoors (sidewalks, crosswalks, bollards, traffic). Speak EVERY user-facing text field strictly in ${languageName}. Always give crystal-clear spatial object recognition ("On your left is..., ahead is..., on your right is...") and direct actionable route/turn instructions ("Turn left here", "Step slightly right", "Walk 3 steps straight"). Keep urgentAlert crisp and fast for immediate on-the-go adjustments. Never invent objects not visible in the frame.`;
 
       const userPrompt = fastScan
-        ? `1-second live walking check: ${contextLines} Immediately identify what is directly ahead, left, and right, and give a crisp 4-to-10-word walk-forward urgentAlert.`
-        : `Analyze this first-person camera view for a blind traveler (works both indoors inside home/buildings and outdoors on streets). ${contextLines} Perform complete object recognition: name what is on the left, straight ahead, and on the right; give unmistakable turn-by-turn directions (turn left, turn right, walk straight, pause) with step counts and clock-face positions; and report every visible object and obstacle.`;
+        ? `FAST LIVE SCAN: ${contextLines} Identify visible objects/obstacles and immediately suggest the safest walking route forward.`
+        : `Analyze this first-person camera view for a blind traveler (works both indoors inside home/buildings and outdoors on streets). ${contextLines} Perform complete object recognition: name what is on the left, straight ahead, and on the right; give unmistakable route & turn-by-turn directions (turn left, turn right, walk straight, pause) with step counts and clock-face positions; and report every visible object and obstacle.`;
 
       const FAST_WALK_SCHEMA = {
         type: Type.OBJECT,
         properties: {
           urgentAlert: { type: Type.STRING },
+          suggestedRoute: { type: Type.STRING },
+          identifiedObjects: {
+            type: Type.ARRAY,
+            items: { type: Type.STRING },
+          },
           urgencyLevel: { type: Type.STRING, enum: ['clear', 'caution', 'danger'] },
           safestPathDirection: {
             type: Type.STRING,
@@ -888,6 +896,8 @@ async function startServer() {
         },
         required: [
           'urgentAlert',
+          'suggestedRoute',
+          'identifiedObjects',
           'urgencyLevel',
           'safestPathDirection',
           'topObstacleName',
@@ -905,14 +915,21 @@ async function startServer() {
           systemInstruction,
           userPrompt,
           geminiSchema: fastScan ? FAST_WALK_SCHEMA : VISION_ANALYSIS_SCHEMA,
-          maxOutputTokens: fastScan ? 140 : undefined,
+          maxOutputTokens: fastScan ? 185 : undefined,
           jsonKeysHint: fastScan
-            ? 'urgentAlert, urgencyLevel ("clear"|"caution"|"danger"), safestPathDirection ("straight"|"slight_left"|"slight_right"|"turn_left"|"turn_right"|"stop"), topObstacleName, topObstacleZone ("left"|"center"|"right"), distanceMeters'
+            ? 'urgentAlert, suggestedRoute, identifiedObjects (array of short strings), urgencyLevel ("clear"|"caution"|"danger"), safestPathDirection ("straight"|"slight_left"|"slight_right"|"turn_left"|"turn_right"|"stop"), topObstacleName, topObstacleZone ("left"|"center"|"right"), distanceMeters'
             : 'urgentAlert, urgencyLevel ("clear"|"caution"|"danger"), safestPathDirection ("straight"|"slight_left"|"slight_right"|"turn_left"|"turn_right"|"stop"), directionalTurnCue, safestPathInstruction, sceneSummary, destinationProgress, environmentType ("indoor"|"outdoor"), matchedMemoryName, lightingCondition ("bright"|"moderate"|"dim"), obstacles (array of {id,name,clockPosition,distanceMeters,distanceSteps,zone,heightLevel,severity,avoidanceTip}), visibleObjects (array of {name,clockPosition,distanceText,zone,heightLevel,spatialNote})',
         });
 
       if (fastScan) {
-        const urgentAlert = String(parsed.urgentAlert || 'Clear ahead, walk forward.');
+        const urgentAlert = String(parsed.urgentAlert || 'Path clear, walk straight ahead.');
+        const suggestedRoute = String(parsed.suggestedRoute || urgentAlert);
+        const rawObjects = Array.isArray(parsed.identifiedObjects)
+          ? parsed.identifiedObjects
+              .map((o) => String(o || '').trim())
+              .filter(Boolean)
+              .slice(0, 5)
+          : [];
         const urgencyLevel =
           parsed.urgencyLevel === 'danger' || parsed.urgencyLevel === 'caution'
             ? parsed.urgencyLevel
@@ -929,16 +946,54 @@ async function startServer() {
         const distM = Math.max(0.5, Number(parsed.distanceMeters) || 3);
         const clockPos = zone === 'left' ? '10 o\'clock' : zone === 'right' ? '2 o\'clock' : '12 o\'clock';
 
+        const visibleObjects =
+          rawObjects.length > 0
+            ? rawObjects.map((label, idx) => {
+                const lower = label.toLowerCase();
+                const objZone = lower.includes('left')
+                  ? 'left'
+                  : lower.includes('right')
+                    ? 'right'
+                    : idx === 0
+                      ? zone
+                      : 'center';
+                const objClock =
+                  objZone === 'left' ? '10 o\'clock' : objZone === 'right' ? '2 o\'clock' : '12 o\'clock';
+                return {
+                  name: label,
+                  clockPosition: objClock,
+                  distanceText: idx === 0 ? `${distM.toFixed(1)}m` : 'nearby',
+                  zone: objZone,
+                  heightLevel: 'waist',
+                  spatialNote: suggestedRoute,
+                };
+              })
+            : topName && topName.toLowerCase() !== 'none'
+              ? [
+                  {
+                    name: topName,
+                    clockPosition: clockPos,
+                    distanceText: `${distM.toFixed(1)}m`,
+                    zone,
+                    heightLevel: 'waist',
+                    spatialNote: suggestedRoute,
+                  },
+                ]
+              : [];
+
         res.json({
           urgentAlert,
           urgencyLevel,
           safestPathDirection,
-          directionalTurnCue: urgentAlert,
-          safestPathInstruction: urgentAlert,
-          sceneSummary: topName && topName.toLowerCase() !== 'none'
-            ? `${topName} detected at ${clockPos} (~${distM.toFixed(1)}m). ${urgentAlert}`
-            : urgentAlert,
-          destinationProgress: destination ? `Heading toward ${destination}.` : 'Walking forward.',
+          directionalTurnCue: suggestedRoute,
+          safestPathInstruction: suggestedRoute,
+          sceneSummary:
+            rawObjects.length > 0
+              ? `Identified: ${rawObjects.join(', ')}. Suggested route: ${suggestedRoute}`
+              : suggestedRoute,
+          destinationProgress: destination
+            ? `Suggested route toward ${destination}: ${suggestedRoute}`
+            : `Suggested route: ${suggestedRoute}`,
           environmentType: 'outdoor',
           matchedMemoryName: '',
           lightingCondition: 'moderate',
@@ -954,26 +1009,14 @@ async function startServer() {
                     zone,
                     heightLevel: 'waist',
                     severity: urgencyLevel === 'danger' ? 'high' : 'medium',
-                    avoidanceTip: urgentAlert,
+                    avoidanceTip: suggestedRoute,
                   },
                 ]
               : [],
-          visibleObjects:
-            topName && topName.toLowerCase() !== 'none'
-              ? [
-                  {
-                    name: topName,
-                    clockPosition: clockPos,
-                    distanceText: `${distM.toFixed(1)}m`,
-                    zone,
-                    heightLevel: 'waist',
-                    spatialNote: urgentAlert,
-                  },
-                ]
-              : [],
+          visibleObjects,
           analyzedAt: Date.now(),
           source: 'online-gemini',
-          modelUsed: `${providerUsed.toUpperCase()}: ${modelUsed} (1s Fast)`,
+          modelUsed: `${providerUsed.toUpperCase()}: ${modelUsed} (Fast Scan)`,
         });
         return;
       }
