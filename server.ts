@@ -2392,7 +2392,11 @@ Rules:
     }
   });
 
-  // Multilingual Natural Human Jarvis Voice synthesis via free-tier Gemini 3.8 Flash Lite TTS (v1beta)
+  // In-memory fast caches so repeated camera instructions translate & speak in <5ms with identical Charon Jarvis voice
+  const ttsTranslationCache = new Map<string, string>();
+  const ttsAudioCache = new Map<string, { audioBase64: string; mimeType: string }>();
+
+  // Multilingual Natural Human Jarvis Voice synthesis via free-tier Gemini 3.8 Flash Lite TTS (v1beta, Charon)
   app.post('/api/voice/tts', async (req, res) => {
     try {
       const { text, languageName = 'English' } = req.body ?? {};
@@ -2404,6 +2408,54 @@ Rules:
       const ttsAi = getTtsGeminiClient();
       const clipped = text.trim().slice(0, 750);
       const cleanLang = resolveLanguageName(languageName);
+      const isEnglishTarget = cleanLang.toLowerCase() === 'english';
+
+      const audioCacheKey = `${cleanLang}::${clipped}`;
+      const cachedAudio = ttsAudioCache.get(audioCacheKey);
+      if (cachedAudio) {
+        res.json({
+          audioBase64: cachedAudio.audioBase64,
+          mimeType: cachedAudio.mimeType,
+          voiceName: 'Charon',
+          cached: true,
+        });
+        return;
+      }
+
+      // If user chose a non-English language and the incoming camera cue is English (e.g. fast on-device COCO-SSD scan),
+      // translate cleanly into native script via free Gemini (cached in memory for <5ms repeat hits!) so Charon speaks in their language.
+      let spokenText = clipped;
+      const looksMostlyAsciiEnglish = /^[\x00-\x7F\u2013\u2014\s.,!?'"()\-:/0-9a-zA-Z]+$/.test(clipped);
+      if (!isEnglishTarget && looksMostlyAsciiEnglish) {
+        const transKey = `${cleanLang}::${clipped}`;
+        const cachedTrans = ttsTranslationCache.get(transKey);
+        if (cachedTrans) {
+          spokenText = cachedTrans;
+        } else {
+          try {
+            const textAi = getGeminiClient();
+            const trRes = await textAi.models.generateContent({
+              model: 'gemini-3.1-flash-lite',
+              contents: `You are a professional translator. Translate the English sentence below strictly into ${cleanLang} using the exact native script of ${cleanLang} (never use a neighboring language or keep it in English). Output ONLY the translated sentence:\n\n${clipped}`,
+              config: {
+                maxOutputTokens: 160,
+                temperature: 0.1,
+              },
+            });
+            const translated = (trRes.text ?? '').trim().replace(/^["']|["']$/g, '');
+            if (translated) {
+              spokenText = translated;
+              if (ttsTranslationCache.size > 300) {
+                const firstKey = ttsTranslationCache.keys().next().value;
+                if (firstKey) ttsTranslationCache.delete(firstKey);
+              }
+              ttsTranslationCache.set(transKey, translated);
+            }
+          } catch (trErr) {
+            console.warn('[ClearWay TTS translate fallback]', trErr instanceof Error ? trErr.message : String(trErr));
+          }
+        }
+      }
 
       let response;
       try {
@@ -2414,7 +2466,7 @@ Rules:
               role: 'user',
               parts: [
                 {
-                  text: clipped,
+                  text: spokenText,
                   speechMetadata: {
                     style: `Warm, calm, ultra-clear real human Jarvis guide speaking naturally and briskly in ${cleanLang}`,
                   },
@@ -2435,6 +2487,7 @@ Rules:
         console.warn('[ClearWay TTS fallback]', err instanceof Error ? err.message : String(err));
         res.json({
           audioBase64: null,
+          spokenText,
           fallback: 'browser-tts',
         });
         return;
@@ -2445,14 +2498,23 @@ Rules:
       if (!base64Audio) {
         res.json({
           audioBase64: null,
+          spokenText,
           fallback: 'browser-tts',
         });
         return;
       }
 
+      const mimeType = inlineAudio?.mimeType || 'audio/wav';
+      if (ttsAudioCache.size > 80) {
+        const firstKey = ttsAudioCache.keys().next().value;
+        if (firstKey) ttsAudioCache.delete(firstKey);
+      }
+      ttsAudioCache.set(audioCacheKey, { audioBase64: base64Audio, mimeType });
+
       res.json({
         audioBase64: base64Audio,
-        mimeType: inlineAudio?.mimeType || 'audio/wav',
+        mimeType,
+        spokenText,
         voiceName: 'Charon',
       });
     } catch {

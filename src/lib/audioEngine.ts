@@ -3,6 +3,9 @@ import type { AudioSettings, SeverityLevel, SpatialZone } from '../types/navigat
 class ClearWayAudioEngine {
   private audioCtx: AudioContext | null = null;
   private activeHtmlAudio: HTMLAudioElement | null = null;
+  private activeTtsAbort: AbortController | null = null;
+  private speechSeq = 0;
+  private charonAudioCache = new Map<string, { audioBase64: string; mimeType: string }>();
   private isMuted = false;
 
   private getContext(): AudioContext | null {
@@ -27,6 +30,11 @@ class ClearWayAudioEngine {
   }
 
   public stopSpeech() {
+    this.speechSeq += 1;
+    if (this.activeTtsAbort) {
+      this.activeTtsAbort.abort();
+      this.activeTtsAbort = null;
+    }
     if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
       window.speechSynthesis.cancel();
     }
@@ -194,10 +202,44 @@ class ClearWayAudioEngine {
     });
   }
 
+  private async playBase64Audio(
+    audioBase64: string,
+    mimeType: string,
+    rate: number,
+    fallbackText: string,
+    langCode: string,
+    seq: number,
+    onStart?: () => void,
+    onEnd?: () => void
+  ): Promise<void> {
+    if (seq !== this.speechSeq || this.isMuted) return;
+    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+      window.speechSynthesis.cancel();
+    }
+    if (this.activeHtmlAudio) {
+      this.activeHtmlAudio.pause();
+      this.activeHtmlAudio.currentTime = 0;
+      this.activeHtmlAudio = null;
+    }
+    const audio = new Audio(`data:${mimeType};base64,${audioBase64}`);
+    audio.playbackRate = Math.min(1.5, Math.max(0.9, rate));
+    this.activeHtmlAudio = audio;
+    audio.onplay = () => onStart?.();
+    audio.onended = () => {
+      if (this.activeHtmlAudio === audio) this.activeHtmlAudio = null;
+      onEnd?.();
+    };
+    audio.onerror = () => {
+      if (this.activeHtmlAudio === audio) this.activeHtmlAudio = null;
+      this.speakWithBrowser(fallbackText, rate, langCode, false, onStart, onEnd);
+    };
+    await audio.play();
+  }
+
   /**
-   * Speaks navigation text with real human Gemini 3.8 Flash Lite voice (`Charon`) whenever online
-   * and `useGeminiTts` is enabled. Reflex collision alerts (`preferInstantLocal: true`) or offline
-   * mode use instant zero-latency on-device speechSynthesis.
+   * Speaks navigation text with the exact same real human Gemini Jarvis voice (`Charon`) as Live Jarvis
+   * whenever online and `useGeminiTts` is enabled, with an instant in-memory cache for repeated cues.
+   * Falls back seamlessly to on-device voice when offline.
    */
   public async speak(
     text: string,
@@ -230,11 +272,37 @@ class ClearWayAudioEngine {
     if (priority === 'urgent') {
       this.stopSpeech();
     }
+    const mySeq = ++this.speechSeq;
 
-    // Use real human Gemini Jarvis voice (v1beta Charon) when online unless 0ms local reflex is requested
+    // Use real human Gemini Jarvis voice (v1beta Charon — identical to Live Jarvis!) whenever online
     if (useGeminiTts && !offlineMode && !preferInstantLocal) {
+      const cacheKey = `${languageName}::${text.trim()}`;
+      const cached = this.charonAudioCache.get(cacheKey);
+      if (cached) {
+        try {
+          await this.playBase64Audio(
+            cached.audioBase64,
+            cached.mimeType,
+            rate,
+            text,
+            langCode,
+            mySeq,
+            onStart,
+            onEnd
+          );
+          return;
+        } catch {
+          // Fall through to browser speech if autoplay blocked
+        }
+      }
+
+      if (this.activeTtsAbort) {
+        this.activeTtsAbort.abort();
+      }
       const controller = new AbortController();
-      const timeoutId = window.setTimeout(() => controller.abort(), 2400);
+      this.activeTtsAbort = controller;
+      const timeoutId = window.setTimeout(() => controller.abort(), 4800);
+      let fallbackText = text;
       try {
         const res = await fetch('/api/voice/tts', {
           method: 'POST',
@@ -243,33 +311,51 @@ class ClearWayAudioEngine {
           body: JSON.stringify({ text, languageName }),
         });
         window.clearTimeout(timeoutId);
+        if (mySeq !== this.speechSeq) return;
         if (res.ok) {
-          const data = (await res.json()) as { audioBase64?: string; mimeType?: string };
+          const data = (await res.json()) as {
+            audioBase64?: string;
+            mimeType?: string;
+            spokenText?: string;
+          };
+          if (data.spokenText) {
+            fallbackText = data.spokenText;
+          }
           if (data.audioBase64) {
-            this.stopSpeech();
             const mime = data.mimeType || 'audio/wav';
-            const audio = new Audio(`data:${mime};base64,${data.audioBase64}`);
-            audio.playbackRate = Math.min(1.5, Math.max(0.9, rate));
-            this.activeHtmlAudio = audio;
-            audio.onplay = () => onStart?.();
-            audio.onended = () => {
-              this.activeHtmlAudio = null;
-              onEnd?.();
-            };
-            audio.onerror = () => {
-              this.activeHtmlAudio = null;
-              this.speakWithBrowser(text, rate, langCode, false, onStart, onEnd);
-            };
-            await audio.play();
+            if (this.charonAudioCache.size > 60) {
+              const firstKey = this.charonAudioCache.keys().next().value;
+              if (firstKey) this.charonAudioCache.delete(firstKey);
+            }
+            this.charonAudioCache.set(cacheKey, { audioBase64: data.audioBase64, mimeType: mime });
+            await this.playBase64Audio(
+              data.audioBase64,
+              mime,
+              rate,
+              fallbackText,
+              langCode,
+              mySeq,
+              onStart,
+              onEnd
+            );
             return;
           }
         }
       } catch {
         window.clearTimeout(timeoutId);
-        // Fallback immediately to on-device voice
+        if (mySeq !== this.speechSeq) return;
+        // Fallback immediately to on-device voice if offline or timed out
+      } finally {
+        if (this.activeTtsAbort === controller) {
+          this.activeTtsAbort = null;
+        }
       }
+      if (mySeq !== this.speechSeq) return;
+      this.speakWithBrowser(fallbackText, rate, langCode, priority === 'urgent', onStart, onEnd);
+      return;
     }
 
+    if (mySeq !== this.speechSeq) return;
     this.speakWithBrowser(text, rate, langCode, priority === 'urgent', onStart, onEnd);
   }
 

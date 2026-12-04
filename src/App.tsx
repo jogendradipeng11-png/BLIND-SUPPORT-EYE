@@ -347,11 +347,13 @@ export default function App() {
       if (options?.logType) {
         appendLog(options.logType, text, options.urgency);
       }
-      // If Real-Time Live Jarvis is connected, forward scan/urgent cues into Live Jarvis so voices never collide
-      if (liveJarvisActiveRef.current && !options?.preferInstantLocal) {
+      // If Real-Time Live Jarvis is connected, forward ALL instructions into Live Jarvis in the user's selected language
+      // so the Live Jarvis human voice and camera instruction voice are 100% identical and never collide!
+      if (liveJarvisActiveRef.current) {
         if (urgent || options?.forceLiveSpeak) {
+          const spokenLang = options?.overrideLanguageName ?? activeLanguage.name;
           geminiLiveJarvis.sendContextUpdate(
-            `Tell the user this fast live scan result right now in 1 short sentence: ${text}`,
+            `Speak strictly in ${spokenLang}. Tell the user this instruction clearly right now in 1 short sentence: ${text}`,
             true
           );
         }
@@ -401,13 +403,21 @@ export default function App() {
     ]
   );
 
-  // Switch spoken/listening language cleanly with spoken Jarvis confirmation
+  // Switch spoken/listening language cleanly with spoken Jarvis confirmation (and live-update Live Jarvis if running!)
   const handleSelectLanguage = useCallback(
     (langCode: string) => {
       const target = findLanguageByCode(langCode);
       setAudioSettings((prev) => ({ ...prev, languageCode: target.code }));
+      if (liveJarvisActiveRef.current) {
+        geminiLiveJarvis.sendContextUpdate(
+          `LANGUAGE SWITCH: From right now onward, listen and speak strictly in ${target.name}. Greet the user briefly in ${target.name}: "${target.jarvisGreeting}"`,
+          true
+        );
+        return;
+      }
       speakMessage(target.jarvisGreeting, {
-        urgent: false,
+        urgent: true,
+        forceLiveSpeak: true,
         logType: 'system',
         overrideLangCode: target.code,
         overrideLanguageName: target.name,
@@ -749,7 +759,7 @@ export default function App() {
         lastAutoSpokenKeyRef.current = '';
         speakMessage(
           `Live ${requestedFacing === 'environment' ? 'rear' : 'front'} camera active. Scanning now.`,
-          { urgent: true, preferInstantLocal: true, logType: 'system' }
+          { urgent: true, forceLiveSpeak: true, logType: 'system' }
         );
         window.setTimeout(() => {
           void runSpatialScanRef.current?.({ manualTrigger: false, forceSpeak: true });
@@ -1158,7 +1168,6 @@ export default function App() {
               : '';
           speakMessage(`${objLead}${result.urgentAlert}${routeLine}`.trim(), {
             urgent: result.urgencyLevel === 'danger' || !opts.localHadObjects,
-            preferInstantLocal: !liveJarvisActiveRef.current,
             forceLiveSpeak: true,
             logType: 'alert',
             urgency: result.urgencyLevel,
@@ -1177,7 +1186,6 @@ export default function App() {
           lastAutoSpokenAtRef.current = now;
           speakMessage(spoken, {
             urgent: true,
-            preferInstantLocal: !liveJarvisActiveRef.current,
             forceLiveSpeak: true,
             logType: 'alert',
             urgency: result.urgencyLevel,
@@ -1202,7 +1210,6 @@ export default function App() {
           const fastSpoken = `${result.urgentAlert}${routeLine}`.trim();
           speakMessage(fastSpoken, {
             urgent: result.urgencyLevel === 'danger' || sceneChanged,
-            preferInstantLocal: !liveJarvisActiveRef.current,
             forceLiveSpeak: sceneChanged || isHazard,
             logType: 'alert',
             urgency: result.urgencyLevel,
@@ -1930,14 +1937,9 @@ export default function App() {
           if (reflex.isImmediateDanger && now - lastReflexAlertAtRef.current >= 1800) {
             lastReflexAlertAtRef.current = now;
             audioEngine.playObstacleEarcon(reflex.hazardZone, 'high', audioSettings);
-            if (liveJarvisActiveRef.current) {
-              geminiLiveJarvis.sendContextUpdate(
-                `IMMEDIATE SAFETY ALERT from on-device camera sensor: ${reflex.shortWarning}. Warn the user right now in 1 crisp phrase!`
-              );
-            }
             speakMessage(reflex.shortWarning, {
               urgent: true,
-              preferInstantLocal: true,
+              forceLiveSpeak: true,
               logType: 'alert',
               urgency: 'danger',
             });
@@ -3946,7 +3948,6 @@ export default function App() {
                     : '';
                 speakMessage(`${objPart}${analysis.urgentAlert}${routePart}`.trim(), {
                   urgent: true,
-                  preferInstantLocal: !liveJarvisActiveRef.current,
                   forceLiveSpeak: true,
                 });
               }}
