@@ -248,6 +248,7 @@ class ClearWayAudioEngine {
       rate?: number;
       langCode?: string;
       languageName?: string;
+      voiceName?: string;
       useGeminiTts?: boolean;
       offlineMode?: boolean;
       preferInstantLocal?: boolean;
@@ -262,6 +263,7 @@ class ClearWayAudioEngine {
       rate = 1.15,
       langCode = 'en-US',
       languageName = 'English',
+      voiceName = 'Charon',
       useGeminiTts = false,
       offlineMode = false,
       preferInstantLocal = false,
@@ -274,9 +276,9 @@ class ClearWayAudioEngine {
     }
     const mySeq = ++this.speechSeq;
 
-    // Use real human Gemini Jarvis voice (v1beta Charon — identical to Live Jarvis!) whenever online
+    // Use real human Gemini Jarvis voice (identical to Live Jarvis) whenever online
     if (useGeminiTts && !offlineMode && !preferInstantLocal) {
-      const cacheKey = `${languageName}::${text.trim()}`;
+      const cacheKey = `${voiceName}::${languageName}::${text.trim()}`;
       const cached = this.charonAudioCache.get(cacheKey);
       if (cached) {
         try {
@@ -308,7 +310,7 @@ class ClearWayAudioEngine {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           signal: controller.signal,
-          body: JSON.stringify({ text, languageName }),
+          body: JSON.stringify({ text, languageName, voiceName }),
         });
         window.clearTimeout(timeoutId);
         if (mySeq !== this.speechSeq) return;

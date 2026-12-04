@@ -7,7 +7,11 @@ import { MobileBottomBar } from './components/MobileBottomBar';
 import { HelpAssistModal } from './components/HelpAssistModal';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { audioEngine } from './lib/audioEngine';
-import { geminiLiveJarvis, type LiveJarvisStatus } from './lib/geminiLiveJarvis';
+import {
+  geminiLiveJarvis,
+  type LiveJarvisStatus,
+  type LiveJarvisToolCall,
+} from './lib/geminiLiveJarvis';
 import { resetOfflineMotionBaseline } from './lib/offlineVisionEngine';
 import {
   analyzeFrameInstantFree,
@@ -87,6 +91,80 @@ import type {
   SavedRoute,
   VisionAnalysisResult,
 } from './types/navigation';
+
+const JARVIS_VOICE_CHOICES = ['Charon', 'Kore', 'Aoede', 'Fenrir', 'Puck'] as const;
+type JarvisVoiceName = (typeof JARVIS_VOICE_CHOICES)[number];
+const JARVIS_VOICE_STORAGE_KEY = 'clearway_jarvis_voice_v1';
+
+function loadSavedJarvisVoice(): JarvisVoiceName {
+  if (typeof window === 'undefined') return 'Charon';
+  try {
+    const saved = window.localStorage.getItem(JARVIS_VOICE_STORAGE_KEY);
+    if (saved && (JARVIS_VOICE_CHOICES as readonly string[]).includes(saved)) {
+      return saved as JarvisVoiceName;
+    }
+  } catch {
+    // Ignore storage errors
+  }
+  return 'Charon';
+}
+
+function resolveRequestedJarvisVoice(rawInput: string, current: JarvisVoiceName): JarvisVoiceName {
+  const lower = (rawInput || '').trim().toLowerCase();
+  if (lower.includes('charon')) return 'Charon';
+  if (lower.includes('kore')) return 'Kore';
+  if (lower.includes('aoede') || lower.includes('aode')) return 'Aoede';
+  if (lower.includes('fenrir')) return 'Fenrir';
+  if (lower.includes('puck')) return 'Puck';
+  if (
+    lower.includes('soft') ||
+    lower.includes('gentle') ||
+    lower.includes('calm female') ||
+    lower.includes('warm female')
+  ) {
+    return 'Aoede';
+  }
+  if (
+    lower.includes('female') ||
+    lower.includes('woman') ||
+    lower.includes('girl') ||
+    lower.includes('lady') ||
+    lower.includes('mahila') ||
+    lower.includes('ladki')
+  ) {
+    return current === 'Kore' ? 'Aoede' : 'Kore';
+  }
+  if (lower.includes('deep') || lower.includes('heavy') || lower.includes('strong')) {
+    return 'Fenrir';
+  }
+  if (lower.includes('fast') || lower.includes('bright') || lower.includes('upbeat') || lower.includes('young')) {
+    return 'Puck';
+  }
+  if (lower.includes('male') || lower.includes('man') || lower.includes('boy') || lower.includes('default') || lower.includes('original')) {
+    return current === 'Charon' ? 'Fenrir' : 'Charon';
+  }
+  const idx = JARVIS_VOICE_CHOICES.indexOf(current);
+  return JARVIS_VOICE_CHOICES[(idx + 1) % JARVIS_VOICE_CHOICES.length];
+}
+
+function findLanguageBySpokenOrName(rawQuery: string) {
+  const clean = (rawQuery || '').trim();
+  if (!clean) return null;
+  const detected = detectSpokenLanguageSwitch(clean);
+  if (detected) return detected;
+  const lower = clean.toLowerCase();
+  return (
+    SUPPORTED_LANGUAGES.find(
+      (l) =>
+        l.name.toLowerCase() === lower ||
+        l.nativeLabel.toLowerCase() === lower ||
+        l.code.toLowerCase() === lower ||
+        l.name.toLowerCase().includes(lower) ||
+        lower.includes(l.name.toLowerCase()) ||
+        l.voiceKeywords.some((kw) => lower.includes(kw.toLowerCase()))
+    ) ?? null
+  );
+}
 
 interface SpeechRecognitionEventLike {
   resultIndex: number;
@@ -260,6 +338,9 @@ export default function App() {
   const [handsFreeVoice, setHandsFreeVoice] = useState(false);
   const [liveJarvisStatus, setLiveJarvisStatus] = useState<LiveJarvisStatus>('idle');
   const [liveJarvisReply, setLiveJarvisReply] = useState('');
+  const [jarvisVoiceName, setJarvisVoiceName] = useState<JarvisVoiceName>(() =>
+    loadSavedJarvisVoice()
+  );
   const [isVoiceOrchestrating, setIsVoiceOrchestrating] = useState(false);
   const [isAssistantSpeaking, setIsAssistantSpeaking] = useState(false);
   const [lastAiActionLabel, setLastAiActionLabel] = useState<string | null>(null);
@@ -267,15 +348,25 @@ export default function App() {
   const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
   const handsFreeVoiceRef = useRef(false);
   const liveJarvisActiveRef = useRef(false);
+  const jarvisVoiceNameRef = useRef<JarvisVoiceName>(jarvisVoiceName);
   const lastLiveActionTextRef = useRef('');
+  const lastToolActionAtRef = useRef<{ action: string; at: number }>({ action: '', at: 0 });
   const isListeningRef = useRef(false);
   const isAssistantSpeakingRef = useRef(false);
   const restartListenTimerRef = useRef<number | null>(null);
   const startVoiceSessionRef = useRef<((silentTone?: boolean) => void) | null>(null);
+  const startLiveJarvisSessionRef = useRef<
+    ((overrides?: { voiceName?: JarvisVoiceName; languageName?: string; customGreeting?: string }) => void) | null
+  >(null);
+  const executeJarvisActionRef = useRef<((action: string, value?: string) => void) | null>(null);
   const routeActionsRef = useRef<{
     stepRoute: (delta: number) => void;
     repeatRouteStep: () => void;
   } | null>(null);
+
+  useEffect(() => {
+    jarvisVoiceNameRef.current = jarvisVoiceName;
+  }, [jarvisVoiceName]);
 
   const voiceSupported =
     typeof window !== 'undefined' &&
@@ -352,10 +443,12 @@ export default function App() {
         urgent?: boolean;
         preferInstantLocal?: boolean;
         forceLiveSpeak?: boolean;
+        cameraInstruction?: boolean;
         logType?: GuidanceLogEntry['type'];
         urgency?: VisionAnalysisResult['urgencyLevel'];
         overrideLangCode?: string;
         overrideLanguageName?: string;
+        overrideVoiceName?: JarvisVoiceName;
       }
     ) => {
       const urgent = options?.urgent ?? false;
@@ -369,8 +462,7 @@ export default function App() {
       if (options?.logType) {
         appendLog(options.logType, text, options.urgency);
       }
-      // If Real-Time Live Jarvis is connected, forward ALL instructions into Live Jarvis in the user's selected language
-      // so the Live Jarvis human voice and camera instruction voice are 100% identical and never collide!
+      // AI Live Jarvis is the SINGLE unified voice handling ALL spoken instructions (camera, lens, route, Q&A)
       if (liveJarvisActiveRef.current) {
         if (urgent || options?.forceLiveSpeak) {
           const spokenLang = options?.overrideLanguageName ?? activeLanguage.name;
@@ -379,6 +471,12 @@ export default function App() {
             true
           );
         }
+        return;
+      }
+
+      // Separate camera instruction voice is REMOVED online: AI Jarvis handles camera instructions while speaking!
+      // (Keep local speech active only if user explicitly switched into Offline Mode.)
+      if (options?.cameraInstruction && !offlineMode) {
         return;
       }
 
@@ -400,6 +498,7 @@ export default function App() {
         rate: audioSettings.speechRate,
         langCode: options?.overrideLangCode ?? activeLanguage.code,
         languageName: options?.overrideLanguageName ?? activeLanguage.name,
+        voiceName: options?.overrideVoiceName ?? jarvisVoiceNameRef.current,
         useGeminiTts: audioSettings.voiceEngine === 'gemini',
         offlineMode,
         onStart: () => {
@@ -425,11 +524,12 @@ export default function App() {
     ]
   );
 
-  // Switch spoken/listening language cleanly with spoken Jarvis confirmation (and live-update Live Jarvis if running!)
+  // Switch spoken/listening language cleanly with spoken Jarvis confirmation (works from Language Set OR by asking Jarvis!)
   const handleSelectLanguage = useCallback(
     (langCode: string) => {
       const target = findLanguageByCode(langCode);
       setAudioSettings((prev) => ({ ...prev, languageCode: target.code }));
+      setLastAiActionLabel(`Language: ${target.name}`);
       if (liveJarvisActiveRef.current) {
         geminiLiveJarvis.sendContextUpdate(
           `LANGUAGE SWITCH: From right now onward, listen and speak strictly in ${target.name}. Greet the user briefly in ${target.name}: "${target.jarvisGreeting}"`,
@@ -446,6 +546,37 @@ export default function App() {
       });
     },
     [speakMessage]
+  );
+
+  // Switch Jarvis voice persona (Charon / Kore / Aoede / Fenrir / Puck) by asking Jarvis verbally!
+  const handleChangeJarvisVoice = useCallback(
+    (requestedVoice: string) => {
+      const nextVoice = resolveRequestedJarvisVoice(requestedVoice, jarvisVoiceNameRef.current);
+      jarvisVoiceNameRef.current = nextVoice;
+      setJarvisVoiceName(nextVoice);
+      try {
+        window.localStorage.setItem(JARVIS_VOICE_STORAGE_KEY, nextVoice);
+      } catch {
+        // Ignore storage errors
+      }
+      setLastAiActionLabel(`Jarvis Voice: ${nextVoice}`);
+
+      if (liveJarvisActiveRef.current && !offlineMode) {
+        startLiveJarvisSessionRef.current?.({
+          voiceName: nextVoice,
+          languageName: activeLanguage.name,
+          customGreeting: `Speak strictly in ${activeLanguage.name}. Confirm in 1 brief, warm human sentence that you switched your Jarvis voice to ${nextVoice} and are ready to help.`,
+        });
+        return;
+      }
+
+      speakMessage(`Jarvis voice changed to ${nextVoice}.`, {
+        urgent: true,
+        logType: 'system',
+        overrideVoiceName: nextVoice,
+      });
+    },
+    [activeLanguage.name, offlineMode, speakMessage]
   );
 
   // Sync Tailwind v4 dark mode class on <html>
@@ -1104,7 +1235,7 @@ export default function App() {
         lastAutoSpokenKeyRef.current = '';
         speakMessage(
           `Live ${requestedFacing === 'environment' ? 'rear' : 'front'} camera active. Scanning now.`,
-          { urgent: true, forceLiveSpeak: true, logType: 'system' }
+          { urgent: true, forceLiveSpeak: true, cameraInstruction: true, logType: 'system' }
         );
         window.setTimeout(() => {
           void runSpatialScanRef.current?.({ manualTrigger: false, forceSpeak: true });
@@ -1350,7 +1481,7 @@ export default function App() {
 
       const spokenFull = `${data.standingPositionSpoken} ${data.nextTurnGuidance}`;
       setLastRecallSummary(spokenFull);
-      speakMessage(spokenFull, { urgent: false, logType: 'route' });
+      speakMessage(spokenFull, { urgent: false, forceLiveSpeak: true, logType: 'route' });
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Unable to recall location right now.';
       setApiNotice(msg);
@@ -1514,6 +1645,7 @@ export default function App() {
           speakMessage(`${objLead}${result.urgentAlert}${routeLine}`.trim(), {
             urgent: result.urgencyLevel === 'danger' || !opts.localHadObjects,
             forceLiveSpeak: true,
+            cameraInstruction: true,
             logType: 'alert',
             urgency: result.urgencyLevel,
           });
@@ -1532,13 +1664,14 @@ export default function App() {
           speakMessage(spoken, {
             urgent: true,
             forceLiveSpeak: true,
+            cameraInstruction: true,
             logType: 'alert',
             urgency: result.urgencyLevel,
           });
           return;
         }
 
-        // Continuous Live Camera instant reply: speak the moment a new object or direction is seen!
+        // Continuous Live Camera instant reply: speak via AI Live Jarvis the moment a new object or direction is seen!
         const shouldSpeakNow =
           result.urgencyLevel === 'danger'
             ? sceneChanged || elapsed >= 1300
@@ -1556,6 +1689,7 @@ export default function App() {
           speakMessage(fastSpoken, {
             urgent: result.urgencyLevel === 'danger' || sceneChanged,
             forceLiveSpeak: sceneChanged || isHazard,
+            cameraInstruction: true,
             logType: 'alert',
             urgency: result.urgencyLevel,
           });
@@ -1833,6 +1967,7 @@ export default function App() {
 
         speakMessage(`${data.headline}. ${data.spokenGuide}${textLine} ${data.safetyInstruction}`, {
           urgent: false,
+          forceLiveSpeak: true,
           logType: 'lens',
         });
       } catch (err) {
@@ -2285,6 +2420,7 @@ export default function App() {
             speakMessage(reflex.shortWarning, {
               urgent: true,
               forceLiveSpeak: true,
+              cameraInstruction: true,
               logType: 'alert',
               urgency: 'danger',
             });
@@ -2555,7 +2691,7 @@ export default function App() {
         `${obj.name}, ${obj.zone}, ${obj.clockPosition}, ${obj.distanceText}. ${obj.spatialNote}`
     );
     const fullText = `${lines.join(' ')}`;
-    speakMessage(fullText, { urgent: false, logType: 'answer' });
+    speakMessage(fullText, { urgent: false, forceLiveSpeak: true, logType: 'answer' });
   }, [analysis, runSpatialScan, speakMessage]);
 
   const handleToggleOfflineMode = useCallback(() => {
@@ -2974,6 +3110,23 @@ export default function App() {
       }
 
       if (
+        lower.includes('change voice') ||
+        lower.includes('switch voice') ||
+        lower.includes('change your voice') ||
+        lower.includes('different voice') ||
+        lower.includes('female voice') ||
+        lower.includes('male voice') ||
+        lower.includes('voice to charon') ||
+        lower.includes('voice to kore') ||
+        lower.includes('voice to aoede') ||
+        lower.includes('voice to fenrir') ||
+        lower.includes('voice to puck')
+      ) {
+        handleChangeJarvisVoice(clean);
+        return;
+      }
+
+      if (
         lower.includes('help') ||
         lower.includes('emergency') ||
         lower.includes('madad') ||
@@ -3152,6 +3305,7 @@ export default function App() {
       handleAskCamera,
       handleAskForHelp,
       handleCacheWebModel,
+      handleChangeJarvisVoice,
       handleCompleteRouteAndAutoSave,
       handleExplainAllButtons,
       handleLensInspect,
@@ -3751,6 +3905,375 @@ export default function App() {
     }
   }, [offlineMode, scheduleHandsFreeResume]);
 
+  // Unified AI Jarvis Action Controller: runs ALL ClearWay tools directly from Live Jarvis tool calls or speech!
+  const executeJarvisAction = useCallback(
+    (rawAction: string, rawValue?: string) => {
+      const action = (rawAction || '').trim().toLowerCase();
+      const value = (rawValue || '').trim();
+      const now = Date.now();
+      const dedupeKey = `${action}:${value.toLowerCase()}`;
+      if (
+        lastToolActionAtRef.current.action === dedupeKey &&
+        now - lastToolActionAtRef.current.at < 1600
+      ) {
+        return;
+      }
+      lastToolActionAtRef.current = { action: dedupeKey, at: now };
+
+      switch (action) {
+        case 'scan_path':
+          setLastAiActionLabel('Jarvis · Scanning Path');
+          void runSpatialScan({ manualTrigger: true, forceSpeak: true });
+          break;
+        case 'lens_inspect':
+          setLastAiActionLabel('Jarvis · Lens Inspect');
+          void handleLensInspect(value || undefined);
+          break;
+        case 'where_am_i':
+          setLastAiActionLabel('Jarvis · Where Am I');
+          void handleRecallWhereAmI();
+          break;
+        case 'recalibrate':
+          setLastAiActionLabel('Jarvis · Recalibrating');
+          handleRecalibrate();
+          break;
+        case 'start_camera':
+          setLastAiActionLabel('Jarvis · Starting Camera');
+          void startLiveCamera(facingMode);
+          break;
+        case 'flip_camera':
+          setLastAiActionLabel('Jarvis · Flipping Camera');
+          void startLiveCamera(facingMode === 'environment' ? 'user' : 'environment');
+          break;
+        case 'open_map':
+          setRoutesSubView('maps');
+          setActiveSection('routes');
+          setLastAiActionLabel('Jarvis · Opened 10ft Satellite Map');
+          break;
+        case 'record_safe_route':
+          if (!isRecordingSafeRoute) {
+            setRoutesSubView('maps');
+            setActiveSection('routes');
+            handleToggleRecordSafeRoute();
+            setLastAiActionLabel('Jarvis · Recording Safe Route');
+          }
+          break;
+        case 'stop_record_safe_route':
+          if (isRecordingSafeRoute) {
+            handleToggleRecordSafeRoute();
+            setLastAiActionLabel('Jarvis · Saved Safe Route');
+          }
+          break;
+        case 'pin_obstacle':
+          handlePinCurrentObstacle();
+          setLastAiActionLabel('Jarvis · Pinned Obstacle');
+          break;
+        case 'guide_back_safe_route': {
+          const targetRoute =
+            recordedSafeRoutes.find((r) => r.id === selectedSafeRouteId) ||
+            recordedSafeRoutes[0] ||
+            null;
+          if (targetRoute) {
+            setRoutesSubView('maps');
+            setActiveSection('routes');
+            handleStartSafeReturn(targetRoute);
+            setLastAiActionLabel('Jarvis · Safe Return Active');
+          } else if (liveJarvisActiveRef.current) {
+            geminiLiveJarvis.sendContextUpdate(
+              `Speak strictly in ${activeLanguage.name}. Tell the user no safe return route has been recorded yet, and offer to start recording their route now.`,
+              true
+            );
+          }
+          break;
+        }
+        case 'read_all_objects':
+          setLastAiActionLabel('Jarvis · Reading All Objects');
+          handleReadAllObjects();
+          break;
+        case 'ask_help':
+          setLastAiActionLabel('Jarvis · Safety Help');
+          void handleAskForHelp();
+          break;
+        case 'next_step':
+          setLastAiActionLabel('Jarvis · Next Route Step');
+          routeActionsRef.current?.stepRoute(1);
+          break;
+        case 'prev_step':
+          setLastAiActionLabel('Jarvis · Previous Route Step');
+          routeActionsRef.current?.stepRoute(-1);
+          break;
+        case 'repeat_step':
+          setLastAiActionLabel('Jarvis · Repeating Step');
+          routeActionsRef.current?.repeatRouteStep();
+          break;
+        case 'set_destination':
+          if (value) {
+            setDestination(value);
+            setLastAiActionLabel(`Jarvis · Destination: ${value}`);
+            void runSpatialScan({ manualTrigger: true, forceSpeak: true });
+          }
+          break;
+        case 'switch_language': {
+          const matchedLang = findLanguageBySpokenOrName(value);
+          if (matchedLang) {
+            handleSelectLanguage(matchedLang.code);
+          }
+          break;
+        }
+        case 'change_voice':
+          handleChangeJarvisVoice(value || 'next');
+          break;
+        case 'stop_jarvis':
+          geminiLiveJarvis.stop();
+          liveJarvisActiveRef.current = false;
+          handsFreeVoiceRef.current = false;
+          setHandsFreeVoice(false);
+          setLiveJarvisStatus('idle');
+          setLiveJarvisReply('');
+          setLastAiActionLabel('Live Jarvis Off');
+          break;
+        default:
+          break;
+      }
+    },
+    [
+      activeLanguage.name,
+      facingMode,
+      handleAskForHelp,
+      handleChangeJarvisVoice,
+      handleLensInspect,
+      handlePinCurrentObstacle,
+      handleReadAllObjects,
+      handleRecallWhereAmI,
+      handleRecalibrate,
+      handleSelectLanguage,
+      handleStartSafeReturn,
+      handleToggleRecordSafeRoute,
+      isRecordingSafeRoute,
+      recordedSafeRoutes,
+      runSpatialScan,
+      selectedSafeRouteId,
+      startLiveCamera,
+    ]
+  );
+
+  useEffect(() => {
+    executeJarvisActionRef.current = executeJarvisAction;
+  }, [executeJarvisAction]);
+
+  // Launch or reconnect Real-Time Human Live Jarvis (`gemini-3.8-live`) with chosen voice, language & full app control
+  const startLiveJarvisSession = useCallback(
+    (overrides?: {
+      voiceName?: JarvisVoiceName;
+      languageName?: string;
+      customGreeting?: string;
+    }) => {
+      const chosenVoice = overrides?.voiceName ?? jarvisVoiceNameRef.current;
+      const chosenLang = overrides?.languageName ?? activeLanguage.name;
+      setLastAiActionLabel(`Connecting Live Jarvis (${chosenVoice})...`);
+      setLiveJarvisStatus('connecting');
+      setLiveJarvisReply('');
+      lastLiveActionTextRef.current = '';
+
+      const activeRouteNow = savedRoutes.find((r) => r.id === activeRouteId) ?? null;
+      const activeStepNow = activeRouteNow?.steps[activeStepIndex] ?? null;
+      const activeRouteSummary = activeRouteNow
+        ? `${activeRouteNow.name} (${activeRouteNow.totalDistanceText}), step ${activeStepIndex + 1}/${activeRouteNow.steps.length}: ${activeStepNow?.instruction || ''}`
+        : null;
+
+      void geminiLiveJarvis
+        .start({
+          language: chosenLang,
+          voiceName: chosenVoice,
+          customGreeting: overrides?.customGreeting,
+          destination,
+          liveStreetAddress: calibration.liveStreetAddress,
+          gpsLatitude: calibration.gpsLatitude,
+          gpsLongitude: calibration.gpsLongitude,
+          headingDegrees: calibration.compassHeading ?? calibration.referenceBearing,
+          savedPlaces: memories.slice(0, 10).map((m) => `${m.name} (${m.environment})`),
+          activeRouteSummary,
+          latestSceneSummary: analysis
+            ? `${analysis.urgentAlert}. ${analysis.sceneSummary}`
+            : null,
+          getVideoFrameBase64: () => captureCurrentFrame(true)?.dataUrl ?? null,
+          onStatusChange: (status) => {
+            setLiveJarvisStatus(status);
+            if (status === 'listening' || status === 'connected') {
+              liveJarvisActiveRef.current = true;
+              isListeningRef.current = true;
+              isAssistantSpeakingRef.current = false;
+              setIsListening(true);
+              setIsAssistantSpeaking(false);
+              setLastAiActionLabel(`Live Jarvis (${jarvisVoiceNameRef.current}) · Listening`);
+            } else if (status === 'speaking') {
+              liveJarvisActiveRef.current = true;
+              isAssistantSpeakingRef.current = true;
+              setIsAssistantSpeaking(true);
+              setLastAiActionLabel(`Live Jarvis (${jarvisVoiceNameRef.current}) Speaking`);
+            } else if (status === 'idle') {
+              liveJarvisActiveRef.current = false;
+              isListeningRef.current = false;
+              isAssistantSpeakingRef.current = false;
+              setIsListening(false);
+              setIsAssistantSpeaking(false);
+            }
+          },
+          onUserInterrupted: () => {
+            audioEngine.triggerHaptic(28, audioSettings.hapticFeedback);
+            setLiveJarvisReply('');
+            setIsAssistantSpeaking(false);
+            isAssistantSpeakingRef.current = false;
+            setLastAiActionLabel('Stopped · Listening carefully to you');
+          },
+          onToolCall: (calls: LiveJarvisToolCall[]) => {
+            for (const call of calls) {
+              const action = typeof call.args?.action === 'string' ? call.args.action : '';
+              const value = typeof call.args?.value === 'string' ? call.args.value : '';
+              if (action) {
+                executeJarvisActionRef.current?.(action, value);
+              }
+            }
+          },
+          onUserTranscript: (spokenText) => {
+            setTranscriptPreview(spokenText);
+            const lower = spokenText.toLowerCase();
+            if (lower === lastLiveActionTextRef.current) return;
+
+            // Transcript safety net for instant execution of all ClearWay commands (deduped against native tool calls!)
+            if (
+              lower.includes('turn off voice') ||
+              lower.includes('stop hands free') ||
+              lower.includes('hands free off') ||
+              lower.includes('stop jarvis')
+            ) {
+              lastLiveActionTextRef.current = lower;
+              executeJarvisActionRef.current?.('stop_jarvis');
+              return;
+            }
+            const spokenLang = detectSpokenLanguageSwitch(spokenText);
+            if (spokenLang) {
+              lastLiveActionTextRef.current = lower;
+              executeJarvisActionRef.current?.('switch_language', spokenLang.name);
+              return;
+            }
+            if (
+              lower.includes('change voice') ||
+              lower.includes('switch voice') ||
+              lower.includes('change your voice') ||
+              lower.includes('different voice') ||
+              lower.includes('female voice') ||
+              lower.includes('male voice') ||
+              lower.includes('voice to charon') ||
+              lower.includes('voice to kore') ||
+              lower.includes('voice to aoede') ||
+              lower.includes('voice to fenrir') ||
+              lower.includes('voice to puck')
+            ) {
+              lastLiveActionTextRef.current = lower;
+              executeJarvisActionRef.current?.('change_voice', spokenText);
+              return;
+            }
+            if (lower.includes('scan path') || lower.includes('scan ahead') || lower.includes('scan now')) {
+              lastLiveActionTextRef.current = lower;
+              executeJarvisActionRef.current?.('scan_path');
+            } else if (
+              lower.includes('lens inspect') ||
+              lower.includes('use lens') ||
+              lower.includes('inspect with lens') ||
+              lower.includes('read sign') ||
+              lower.includes('read text')
+            ) {
+              lastLiveActionTextRef.current = lower;
+              executeJarvisActionRef.current?.('lens_inspect', spokenText);
+            } else if (lower.includes('where am i')) {
+              lastLiveActionTextRef.current = lower;
+              executeJarvisActionRef.current?.('where_am_i');
+            } else if (lower.includes('stop recording') || lower.includes('save route')) {
+              lastLiveActionTextRef.current = lower;
+              executeJarvisActionRef.current?.('stop_record_safe_route');
+            } else if (lower.includes('record route') || lower.includes('record path') || lower.includes('record my way')) {
+              lastLiveActionTextRef.current = lower;
+              executeJarvisActionRef.current?.('record_safe_route');
+            } else if (lower.includes('pin obstacle') || lower.includes('mark obstacle')) {
+              lastLiveActionTextRef.current = lower;
+              executeJarvisActionRef.current?.('pin_obstacle');
+            } else if (lower.includes('guide back') || lower.includes('return safely') || lower.includes('take me back')) {
+              lastLiveActionTextRef.current = lower;
+              executeJarvisActionRef.current?.('guide_back_safe_route');
+            } else if (lower.includes('read all objects') || lower.includes('list objects')) {
+              lastLiveActionTextRef.current = lower;
+              executeJarvisActionRef.current?.('read_all_objects');
+            } else if (lower.includes('open map') || lower.includes('satellite map') || lower.includes('street map')) {
+              lastLiveActionTextRef.current = lower;
+              executeJarvisActionRef.current?.('open_map');
+            } else if (lower.includes('flip camera') || lower.includes('switch camera')) {
+              lastLiveActionTextRef.current = lower;
+              executeJarvisActionRef.current?.('flip_camera');
+            } else if (lower.includes('start camera') || lower.includes('open camera')) {
+              lastLiveActionTextRef.current = lower;
+              executeJarvisActionRef.current?.('start_camera');
+            } else if (lower.includes('recalibrate')) {
+              lastLiveActionTextRef.current = lower;
+              executeJarvisActionRef.current?.('recalibrate');
+            } else if (lower.includes('next step')) {
+              lastLiveActionTextRef.current = lower;
+              executeJarvisActionRef.current?.('next_step');
+            } else if (lower.includes('previous step') || lower.includes('prev step')) {
+              lastLiveActionTextRef.current = lower;
+              executeJarvisActionRef.current?.('prev_step');
+            } else if (lower.includes('repeat step')) {
+              lastLiveActionTextRef.current = lower;
+              executeJarvisActionRef.current?.('repeat_step');
+            }
+          },
+          onJarvisTranscript: (jarvisText, turnComplete) => {
+            setLiveJarvisReply(jarvisText);
+            if (turnComplete && jarvisText.trim()) {
+              appendLog('answer', jarvisText.trim());
+              lastLiveActionTextRef.current = '';
+            }
+          },
+          onFatalError: () => {
+            // Handled cleanly via fallback below
+          },
+        })
+        .then((ok) => {
+          if (!ok && handsFreeVoiceRef.current) {
+            liveJarvisActiveRef.current = false;
+            setLiveJarvisStatus('idle');
+            setLastAiActionLabel('Hands-Free Voice On');
+            speakMessage(
+              'Hands-Free AI Voice is on. Speak naturally anytime—I can watch your camera and answer anything.',
+              { urgent: true, logType: 'system' }
+            );
+          }
+        });
+    },
+    [
+      activeLanguage.name,
+      activeRouteId,
+      activeStepIndex,
+      analysis,
+      appendLog,
+      audioSettings.hapticFeedback,
+      calibration.compassHeading,
+      calibration.gpsLatitude,
+      calibration.gpsLongitude,
+      calibration.liveStreetAddress,
+      calibration.referenceBearing,
+      captureCurrentFrame,
+      destination,
+      memories,
+      savedRoutes,
+      speakMessage,
+    ]
+  );
+
+  useEffect(() => {
+    startLiveJarvisSessionRef.current = startLiveJarvisSession;
+  }, [startLiveJarvisSession]);
+
   // Toggle Real-Time Human Jarvis Voice (Gemini Live `gemini-3.8-live` online, Offline Jarvis Brain offline)
   const handleToggleHandsFreeVoice = useCallback(() => {
     if (handsFreeVoiceRef.current || liveJarvisActiveRef.current) {
@@ -3797,146 +4320,14 @@ export default function App() {
       return;
     }
 
-    // Online Mode -> Launch REAL-TIME Native Human Jarvis (`gemini-3.8-live`) with 1-FPS Live Camera Watch!
-    setLastAiActionLabel('Connecting Live Jarvis...');
-    setLiveJarvisStatus('connecting');
-    setLiveJarvisReply('');
-    lastLiveActionTextRef.current = '';
-
-    const activeRouteNow = savedRoutes.find((r) => r.id === activeRouteId) ?? null;
-    const activeStepNow = activeRouteNow?.steps[activeStepIndex] ?? null;
-    const activeRouteSummary = activeRouteNow
-      ? `${activeRouteNow.name} (${activeRouteNow.totalDistanceText}), step ${activeStepIndex + 1}/${activeRouteNow.steps.length}: ${activeStepNow?.instruction || ''}`
-      : null;
-
-    void geminiLiveJarvis
-      .start({
-        language: activeLanguage.name,
-        destination,
-        liveStreetAddress: calibration.liveStreetAddress,
-        gpsLatitude: calibration.gpsLatitude,
-        gpsLongitude: calibration.gpsLongitude,
-        headingDegrees: calibration.compassHeading ?? calibration.referenceBearing,
-        savedPlaces: memories.slice(0, 10).map((m) => `${m.name} (${m.environment})`),
-        activeRouteSummary,
-        latestSceneSummary: analysis
-          ? `${analysis.urgentAlert}. ${analysis.sceneSummary}`
-          : null,
-        getVideoFrameBase64: () => captureCurrentFrame(true)?.dataUrl ?? null,
-        onStatusChange: (status) => {
-          setLiveJarvisStatus(status);
-          if (status === 'listening' || status === 'connected') {
-            liveJarvisActiveRef.current = true;
-            isListeningRef.current = true;
-            isAssistantSpeakingRef.current = false;
-            setIsListening(true);
-            setIsAssistantSpeaking(false);
-            setLastAiActionLabel('Live Human Jarvis · Listening Carefully');
-          } else if (status === 'speaking') {
-            liveJarvisActiveRef.current = true;
-            isAssistantSpeakingRef.current = true;
-            setIsAssistantSpeaking(true);
-            setLastAiActionLabel('Live Human Jarvis Speaking');
-          } else if (status === 'idle') {
-            liveJarvisActiveRef.current = false;
-            isListeningRef.current = false;
-            isAssistantSpeakingRef.current = false;
-            setIsListening(false);
-            setIsAssistantSpeaking(false);
-          }
-        },
-        onUserInterrupted: () => {
-          audioEngine.triggerHaptic(28, audioSettings.hapticFeedback);
-          setLiveJarvisReply('');
-          setIsAssistantSpeaking(false);
-          isAssistantSpeakingRef.current = false;
-          setLastAiActionLabel('Stopped · Listening carefully to you');
-        },
-        onUserTranscript: (spokenText) => {
-          setTranscriptPreview(spokenText);
-          const lower = spokenText.toLowerCase();
-          if (lower === lastLiveActionTextRef.current) return;
-
-          // Execute key ClearWay UI/navigation controls seamlessly while Live Jarvis talks!
-          if (
-            lower.includes('turn off voice') ||
-            lower.includes('stop hands free') ||
-            lower.includes('hands free off')
-          ) {
-            lastLiveActionTextRef.current = lower;
-            geminiLiveJarvis.stop();
-            liveJarvisActiveRef.current = false;
-            handsFreeVoiceRef.current = false;
-            setHandsFreeVoice(false);
-            setLiveJarvisStatus('idle');
-            setLastAiActionLabel('Live Jarvis Off');
-            return;
-          }
-          if (lower.includes('open map') || lower.includes('satellite map') || lower.includes('street map')) {
-            lastLiveActionTextRef.current = lower;
-            setRoutesSubView('maps');
-            setActiveSection('routes');
-            setLastAiActionLabel('Opened 10ft Satellite Map');
-          } else if (lower.includes('flip camera') || lower.includes('switch camera')) {
-            lastLiveActionTextRef.current = lower;
-            void startLiveCamera(facingMode === 'environment' ? 'user' : 'environment');
-          } else if (lower.includes('recalibrate')) {
-            lastLiveActionTextRef.current = lower;
-            handleRecalibrate();
-          } else if (lower.includes('next step')) {
-            lastLiveActionTextRef.current = lower;
-            routeActionsRef.current?.stepRoute(1);
-          } else if (lower.includes('previous step') || lower.includes('prev step')) {
-            lastLiveActionTextRef.current = lower;
-            routeActionsRef.current?.stepRoute(-1);
-          }
-        },
-        onJarvisTranscript: (jarvisText, turnComplete) => {
-          setLiveJarvisReply(jarvisText);
-          if (turnComplete && jarvisText.trim()) {
-            appendLog('answer', jarvisText.trim());
-            lastLiveActionTextRef.current = '';
-          }
-        },
-        onFatalError: () => {
-          // Handled cleanly via fallback below
-        },
-      })
-      .then((ok) => {
-        if (!ok && handsFreeVoiceRef.current) {
-          // Seamless fallback to SpeechRecognition + Gemini Voice Orchestrator if Live WS unavailable
-          liveJarvisActiveRef.current = false;
-          setLiveJarvisStatus('idle');
-          setLastAiActionLabel('Hands-Free Voice On');
-          speakMessage(
-            'Hands-Free AI Voice is on. Speak naturally anytime—I can watch your camera and answer anything.',
-            { urgent: true, logType: 'system' }
-          );
-        }
-      });
+    // Online Mode -> Launch REAL-TIME Native Human Jarvis (`gemini-3.8-live`) with 1-FPS Live Camera Watch + Full App Tools!
+    startLiveJarvisSession();
   }, [
-    activeLanguage.name,
-    activeRouteId,
-    activeStepIndex,
-    analysis,
-    appendLog,
-    audioSettings.hapticFeedback,
     audioSettings.spatialEarcons,
-    calibration.compassHeading,
-    calibration.gpsLatitude,
-    calibration.gpsLongitude,
-    calibration.liveStreetAddress,
-    calibration.referenceBearing,
-    captureCurrentFrame,
     clearRestartListenTimer,
-    destination,
-    facingMode,
-    handleRecalibrate,
-    memories,
     offlineMode,
-    savedRoutes,
     speakMessage,
-    startLiveCamera,
+    startLiveJarvisSession,
   ]);
 
   // 1-Tap Single Voice Command (or interrupt & speak immediately)

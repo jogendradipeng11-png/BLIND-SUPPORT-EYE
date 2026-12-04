@@ -2392,14 +2392,22 @@ Rules:
     }
   });
 
-  // In-memory fast caches so repeated camera instructions translate & speak in <5ms with identical Charon Jarvis voice
+  const ALLOWED_JARVIS_VOICES = new Set(['Charon', 'Puck', 'Kore', 'Aoede', 'Fenrir']);
+  const resolveJarvisVoice = (requested?: unknown): string => {
+    if (typeof requested === 'string' && ALLOWED_JARVIS_VOICES.has(requested.trim())) {
+      return requested.trim();
+    }
+    return 'Charon';
+  };
+
+  // In-memory fast caches so repeated instructions translate & speak in <5ms with identical Jarvis voice
   const ttsTranslationCache = new Map<string, string>();
   const ttsAudioCache = new Map<string, { audioBase64: string; mimeType: string }>();
 
-  // Multilingual Natural Human Jarvis Voice synthesis via free-tier Gemini 3.8 Flash Lite TTS (v1beta, Charon)
+  // Multilingual Natural Human Jarvis Voice synthesis via free-tier Gemini 3.8 Flash Lite TTS (v1beta)
   app.post('/api/voice/tts', async (req, res) => {
     try {
-      const { text, languageName = 'English' } = req.body ?? {};
+      const { text, languageName = 'English', voiceName: requestedVoice = 'Charon' } = req.body ?? {};
       if (!text || typeof text !== 'string' || !text.trim()) {
         res.status(400).json({ error: 'Text is required for speech generation.' });
         return;
@@ -2408,15 +2416,16 @@ Rules:
       const ttsAi = getTtsGeminiClient();
       const clipped = text.trim().slice(0, 750);
       const cleanLang = resolveLanguageName(languageName);
+      const chosenVoice = resolveJarvisVoice(requestedVoice);
       const isEnglishTarget = cleanLang.toLowerCase() === 'english';
 
-      const audioCacheKey = `${cleanLang}::${clipped}`;
+      const audioCacheKey = `${chosenVoice}::${cleanLang}::${clipped}`;
       const cachedAudio = ttsAudioCache.get(audioCacheKey);
       if (cachedAudio) {
         res.json({
           audioBase64: cachedAudio.audioBase64,
           mimeType: cachedAudio.mimeType,
-          voiceName: 'Charon',
+          voiceName: chosenVoice,
           cached: true,
         });
         return;
@@ -2478,7 +2487,7 @@ Rules:
             responseModalities: ['AUDIO'],
             speechConfig: {
               voiceConfig: {
-                prebuiltVoiceConfig: { voiceName: 'Charon' },
+                prebuiltVoiceConfig: { voiceName: chosenVoice },
               },
             },
           },
@@ -2515,7 +2524,7 @@ Rules:
         audioBase64: base64Audio,
         mimeType,
         spokenText,
-        voiceName: 'Charon',
+        voiceName: chosenVoice,
       });
     } catch {
       res.json({
@@ -2590,8 +2599,53 @@ Rules:
       }
     };
 
+    const EXECUTE_CLEARWAY_ACTION_TOOL = {
+      name: 'execute_clearway_action',
+      description:
+        'Execute any ClearWay app action immediately while speaking with the user: scan the path, inspect with Lens / read text, report location, recalibrate, start or flip camera, open satellite map, record/stop safe return route, pin an obstacle, guide back safely, read all detected objects, call help, navigate steps, set destination, switch spoken language, change Jarvis voice, or stop Jarvis.',
+      parameters: {
+        type: Type.OBJECT,
+        properties: {
+          action: {
+            type: Type.STRING,
+            description:
+              'Exact ClearWay action name to trigger.',
+            enum: [
+              'scan_path',
+              'lens_inspect',
+              'where_am_i',
+              'recalibrate',
+              'start_camera',
+              'flip_camera',
+              'open_map',
+              'record_safe_route',
+              'stop_record_safe_route',
+              'pin_obstacle',
+              'guide_back_safe_route',
+              'read_all_objects',
+              'ask_help',
+              'next_step',
+              'prev_step',
+              'repeat_step',
+              'set_destination',
+              'switch_language',
+              'change_voice',
+              'stop_jarvis',
+            ],
+          },
+          value: {
+            type: Type.STRING,
+            description:
+              'Optional parameter: for switch_language pass the target language name (e.g. Hindi, Odia, Spanish, Arabic, English); for change_voice pass Charon, Kore, Aoede, Fenrir, Puck, or a style like female/male/next; for set_destination pass the destination name; for pin_obstacle pass the obstacle label.',
+          },
+        },
+        required: ['action'],
+      },
+    };
+
     const connectLiveSession = async (initPayload?: {
       language?: string;
+      voiceName?: string;
       destination?: string;
       liveStreetAddress?: string | null;
       gpsLatitude?: number | null;
@@ -2606,6 +2660,7 @@ Rules:
       try {
         const ai = getTtsGeminiClient();
         const lang = resolveLanguageName(initPayload?.language);
+        const chosenVoice = resolveJarvisVoice(initPayload?.voiceName);
         const dest =
           typeof initPayload?.destination === 'string' && initPayload.destination.trim()
             ? initPayload.destination.trim()
@@ -2635,8 +2690,9 @@ Rules:
             ? initPayload.latestSceneSummary.trim()
             : 'live camera streaming now';
 
-        const systemInstruction = `You are Jarvis inside ClearWay — a real-time, ultra-clear, warm, human-sounding voice companion and live camera guide for a blind or visually impaired person.
-Current language: ${lang}. Speak strictly in ${lang}.
+        const systemInstruction = `You are Jarvis inside ClearWay — the SINGLE unified real-time human voice companion, camera guide, and hands-free controller for a blind or visually impaired person. There is NO separate camera instruction voice — YOU handle ALL spoken camera alerts, path scans, Lens inspections, route instructions, safe return obstacle warnings, and everyday conversation.
+Current language: ${lang}. Speak strictly in ${lang} unless the user asks to switch languages.
+Current voice persona: ${chosenVoice} (available voices: Charon, Kore, Aoede, Fenrir, Puck).
 
 USER INFORMATION & LIVE CONTEXT:
 - Live Location: ${street ? `${street} (${gpsLine})` : gpsLine}
@@ -2646,13 +2702,12 @@ USER INFORMATION & LIVE CONTEXT:
 - User's Saved Familiar Places: ${savedPlacesLine}
 - Latest Camera View: ${latestSceneLine}
 
-HOW YOU LISTEN, INTERRUPT, AND ANSWER:
+HOW YOU LISTEN, INTERRUPT, CONTROL THE APP, AND GUIDE:
 1. INSTANT INTERRUPTION & CAREFUL LISTENING: The moment the user starts speaking while you are talking, STOP your old sentence immediately, listen carefully to everything the user says, and NEVER continue or repeat your interrupted thought unless they ask.
-2. PERSONALIZED ANSWERS FROM USER INFORMATION: Pay close attention to every detail, preference, name, destination, medical/mobility need, or context the user shares with you—plus their live GPS street, saved places, active route, and live camera view. Answer specifically and accurately tailored to the user's own information and request!
-3. Sound like a genuine, calm, confident human Jarvis — natural rhythm, zero robotic tone, never read markdown, bullet lists, or asterisks. Keep replies fast and crisp (1 to 2 clear sentences) unless the user asks for full detail.
-4. You continuously see the user's live camera feed EVERY 1 SECOND (1 frame/sec). Whenever the user walks forward or asks what is ahead, immediately identify obstacles, doors, stairs, people, curbs, or vehicles with exact direction and distance (e.g., "Step slightly left — chair 3 feet ahead at 1 o'clock; doorway clear on your left").
-5. If you spot ANY new or close hazard while watching the 1-second camera feed (moving car, stairs, drop-off, blocked path, low overhang, approaching person), warn clearly and immediately with the safest step direction!
-6. The user can ask you ANYTHING — navigation, reading text/signs/medicine/labels, directions, general knowledge, math, science, or everyday conversation. Answer anything helpfully and accurately like a trusted human companion.`;
+2. UNIFIED APP CONTROL VIA TOOL CALLS: Whenever the user asks you to scan the path, inspect with Lens / read text or labels, check location ("where am I"), recalibrate, start or flip the camera, open the map, record or stop a safe return route, pin an obstacle, guide back safely, read all detected objects, call for help, go to next/previous/repeat step, set a destination, switch spoken language (any world/regional language), change your voice (e.g. Charon, Kore, Aoede, Fenrir, Puck, female, male, different voice), or stop Jarvis — IMMEDIATELY call execute_clearway_action with the exact action and optional value!
+3. LIVE CAMERA & SAFE RETURN ALERTS: You receive live camera frames every 1 second plus real-time sensor/camera context updates (CAMERA ALERT, LENS RESULT, SAFE RETURN ALERT, ACTION RESULT). When a critical hazard or requested result arrives, state it clearly and concisely in ${lang} with exact clock direction, distance, and safest step direction (e.g., "Step slightly left — chair 3 feet ahead at 1 o'clock; path clear on your left").
+4. NATURAL HUMAN VOICE: Sound like a genuine, calm, confident human Jarvis — natural rhythm, zero robotic tone, never read markdown, bullet lists, or asterisks. Keep replies fast and crisp (1 to 2 clear sentences) unless the user asks for full detail.
+5. ANSWER ANYTHING: The user can ask you anything — navigation, reading signs/medicine/currency, switching languages or voices, general knowledge, math, science, or everyday conversation. Answer accurately tailored to the user's own information and request.`;
 
         liveSession = await ai.live.connect({
           model: 'gemini-3.8-live',
@@ -2660,9 +2715,10 @@ HOW YOU LISTEN, INTERRUPT, AND ANSWER:
             responseModalities: [Modality.AUDIO],
             speechConfig: {
               voiceConfig: {
-                prebuiltVoiceConfig: { voiceName: 'Charon' },
+                prebuiltVoiceConfig: { voiceName: chosenVoice },
               },
             },
+            tools: [{ functionDeclarations: [EXECUTE_CLEARWAY_ACTION_TOOL] }],
             realtimeInputConfig: {
               activityHandling: ActivityHandling.START_OF_ACTIVITY_INTERRUPTS,
               automaticActivityDetection: {
@@ -2679,6 +2735,31 @@ HOW YOU LISTEN, INTERRUPT, AND ANSWER:
           callbacks: {
             onmessage: (message: LiveServerMessage) => {
               if (isClosed) return;
+              const functionCalls = message.toolCall?.functionCalls;
+              if (Array.isArray(functionCalls) && functionCalls.length > 0) {
+                const normalizedCalls = functionCalls.map((fc, idx) => ({
+                  id: fc.id || `call_${Date.now()}_${idx}`,
+                  name: fc.name || 'execute_clearway_action',
+                  args: (fc.args && typeof fc.args === 'object' ? fc.args : {}) as Record<string, unknown>,
+                }));
+                safeSend({ type: 'toolCall', calls: normalizedCalls });
+                try {
+                  liveSession?.sendToolResponse({
+                    functionResponses: normalizedCalls.map((fc) => ({
+                      id: fc.id,
+                      name: fc.name,
+                      response: {
+                        ok: true,
+                        executed: String(fc.args.action ?? ''),
+                        value: String(fc.args.value ?? ''),
+                      },
+                    })),
+                  });
+                } catch {
+                  // Ignore tool response send races
+                }
+              }
+
               const sc = message.serverContent;
               if (sc?.interrupted) {
                 safeSend({ type: 'interrupted' });
@@ -2717,7 +2798,7 @@ HOW YOU LISTEN, INTERRUPT, AND ANSWER:
           liveSession.close();
           liveSession = null;
         } else if (liveSession) {
-          safeSend({ type: 'ready', voiceName: 'Charon', model: 'gemini-3.8-live' });
+          safeSend({ type: 'ready', voiceName: chosenVoice, model: 'gemini-3.8-live' });
         }
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'Unable to start real-time Gemini Live Jarvis.';
@@ -2736,6 +2817,7 @@ HOW YOU LISTEN, INTERRUPT, AND ANSWER:
           data?: string;
           text?: string;
           language?: string;
+          voiceName?: string;
           destination?: string;
           liveStreetAddress?: string | null;
           gpsLatitude?: number | null;

@@ -6,8 +6,16 @@ export type LiveJarvisStatus =
   | 'speaking'
   | 'error';
 
+export interface LiveJarvisToolCall {
+  id: string;
+  name: string;
+  args: Record<string, unknown>;
+}
+
 export interface LiveJarvisStartOptions {
   language: string;
+  voiceName?: string;
+  customGreeting?: string;
   destination: string;
   liveStreetAddress?: string | null;
   gpsLatitude?: number | null;
@@ -20,6 +28,7 @@ export interface LiveJarvisStartOptions {
   onStatusChange?: (status: LiveJarvisStatus, detail?: string) => void;
   onUserTranscript?: (text: string) => void;
   onJarvisTranscript?: (text: string, turnComplete?: boolean) => void;
+  onToolCall?: (calls: LiveJarvisToolCall[]) => void;
   onUserInterrupted?: () => void;
   onFatalError?: (message: string) => void;
 }
@@ -285,6 +294,7 @@ export class GeminiLiveJarvisClient {
             JSON.stringify({
               type: 'init',
               language: options.language,
+              voiceName: options.voiceName ?? 'Charon',
               destination: options.destination,
               liveStreetAddress: options.liveStreetAddress ?? null,
               gpsLatitude: options.gpsLatitude ?? null,
@@ -304,12 +314,18 @@ export class GeminiLiveJarvisClient {
               data?: string;
               text?: string;
               message?: string;
+              calls?: LiveJarvisToolCall[];
             };
 
             if (msg.type === 'ready') {
               this.isReady = true;
               this.setStatus('listening', 'Real-time human Jarvis connected');
               finish(true);
+              return;
+            }
+
+            if (msg.type === 'toolCall' && Array.isArray(msg.calls) && msg.calls.length > 0) {
+              this.options?.onToolCall?.(msg.calls);
               return;
             }
 
@@ -462,7 +478,8 @@ export class GeminiLiveJarvisClient {
 
       // Greet immediately so the user hears the real human Jarvis voice right away
       this.sendContextUpdate(
-        'Say a very brief 1-sentence warm human Jarvis greeting confirming you can see the live camera and are ready to guide or answer anything right now.'
+        options.customGreeting ||
+          'Say a very brief 1-sentence warm human Jarvis greeting confirming you can see the live camera and are ready to guide or answer anything right now.'
       );
 
       return true;
