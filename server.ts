@@ -866,14 +866,14 @@ async function startServer() {
         .join(' ');
 
       const systemInstruction = fastScan
-        ? `You are ClearWay Jarvis running ULTRA-FAST LIVE CAMERA SCAN & ROUTE GUIDANCE for a blind person. Speak strictly in ${languageName}. Be FAST, DIRECT, and COMPLETE:
-1. Identify the 1 to 4 most important visible objects/obstacles/landmarks with direction (left, ahead, right) and approximate distance.
-2. Give a clear, actionable suggestedRoute explaining the exact safe path to walk forward (e.g., "Step 2 feet left around the chair, then walk straight toward the doorway" or "Path is open; walk straight ahead along the sidewalk").
-3. urgentAlert MUST be one crisp spoken sentence combining what is identified + the exact route to take right now (max 18 words). Never invent unseen objects.`
+        ? `Ultra-fast blind walking guide in ${languageName}. Be super brief and direct:
+- identifiedObjects: 1 to 3 key objects/obstacles visible.
+- suggestedRoute: 1 short walking instruction (max 12 words, e.g. "Step left around chair, walk straight toward doorway").
+- urgentAlert: 1 crisp sentence combining object + route (max 14 words). Never invent unseen objects.`
         : `You are ClearWay Jarvis, a calm, intelligent, attentive personal mobility AI companion for blind and visually impaired people, working seamlessly both indoors (rooms, furniture, doorways, stairs) and outdoors (sidewalks, crosswalks, bollards, traffic). Speak EVERY user-facing text field strictly in ${languageName}. Always give crystal-clear spatial object recognition ("On your left is..., ahead is..., on your right is...") and direct actionable route/turn instructions ("Turn left here", "Step slightly right", "Walk 3 steps straight"). Keep urgentAlert crisp and fast for immediate on-the-go adjustments. Never invent objects not visible in the frame.`;
 
       const userPrompt = fastScan
-        ? `FAST LIVE SCAN: ${contextLines} Identify visible objects/obstacles and immediately suggest the safest walking route forward.`
+        ? `FAST SCAN (${languageName}): ${contextLines} Name objects + safest walking route.`
         : `Analyze this first-person camera view for a blind traveler (works both indoors inside home/buildings and outdoors on streets). ${contextLines} Perform complete object recognition: name what is on the left, straight ahead, and on the right; give unmistakable route & turn-by-turn directions (turn left, turn right, walk straight, pause) with step counts and clock-face positions; and report every visible object and obstacle.`;
 
       const FAST_WALK_SCHEMA = {
@@ -908,14 +908,14 @@ async function startServer() {
 
       const { data: parsed, modelUsed, providerUsed } =
         await generateStructuredWithMultiProviderFailover({
-          requestedModel,
+          requestedModel: fastScan ? 'gemini-3.1-flash-lite' : requestedModel,
           autoFailover,
           imageBase64: cleanedBase64,
           mimeType,
           systemInstruction,
           userPrompt,
           geminiSchema: fastScan ? FAST_WALK_SCHEMA : VISION_ANALYSIS_SCHEMA,
-          maxOutputTokens: fastScan ? 185 : undefined,
+          maxOutputTokens: fastScan ? 120 : undefined,
           jsonKeysHint: fastScan
             ? 'urgentAlert, suggestedRoute, identifiedObjects (array of short strings), urgencyLevel ("clear"|"caution"|"danger"), safestPathDirection ("straight"|"slight_left"|"slight_right"|"turn_left"|"turn_right"|"stop"), topObstacleName, topObstacleZone ("left"|"center"|"right"), distanceMeters'
             : 'urgentAlert, urgencyLevel ("clear"|"caution"|"danger"), safestPathDirection ("straight"|"slight_left"|"slight_right"|"turn_left"|"turn_right"|"stop"), directionalTurnCue, safestPathInstruction, sceneSummary, destinationProgress, environmentType ("indoor"|"outdoor"), matchedMemoryName, lightingCondition ("bright"|"moderate"|"dim"), obstacles (array of {id,name,clockPosition,distanceMeters,distanceSteps,zone,heightLevel,severity,avoidanceTip}), visibleObjects (array of {name,clockPosition,distanceText,zone,heightLevel,spatialNote})',

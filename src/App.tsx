@@ -10,8 +10,10 @@ import { audioEngine } from './lib/audioEngine';
 import { geminiLiveJarvis, type LiveJarvisStatus } from './lib/geminiLiveJarvis';
 import { resetOfflineMotionBaseline } from './lib/offlineVisionEngine';
 import {
+  analyzeFrameInstantFree,
   analyzeFrameWithLocalModel,
   clearWebCachedModels,
+  ensureFreeNeuralVisionWarm,
   loadOrCacheNeuralModel,
   loadWebCachedModelStatuses,
   runInstantReflexCheck,
@@ -266,6 +268,8 @@ export default function App() {
   const [logs, setLogs] = useState<GuidanceLogEntry[]>([]);
 
   const scanningLockRef = useRef(false);
+  const cloudEnrichLockRef = useRef(false);
+  const lastCloudEnrichAtRef = useRef(0);
   const lastSpokenAlertRef = useRef('');
   const lastAutoSpokenKeyRef = useRef('');
   const lastAutoSpokenAtRef = useRef(0);
@@ -439,13 +443,15 @@ export default function App() {
     void fetchModelRuntimeStatus();
   }, [fetchModelRuntimeStatus]);
 
-  // Silently cache the Instant Offline Jarvis Brain pack & warm cached COCO-SSD Lite into RAM for <40ms detection
+  // Automatically warm 100% FREE on-device COCO-SSD Lite neural vision + Instant Offline Jarvis Brain on startup
+  // so every live camera scan identifies 80 real objects in ~35ms with ZERO API cost or network wait!
   useEffect(() => {
     void cacheOfflineJarvisBrain();
-    const cachedList = loadWebCachedModelStatuses();
-    if (cachedList.some((m) => m.modelId === 'local-coco-ssd-lite' && m.cachedAt > 0)) {
-      void loadOrCacheNeuralModel('local-coco-ssd-lite').catch(() => {});
-    }
+    void ensureFreeNeuralVisionWarm().then((detector) => {
+      if (detector) {
+        setWebCachedModels(loadWebCachedModelStatuses());
+      }
+    });
     return () => {
       geminiLiveJarvis.stop();
     };
@@ -734,16 +740,20 @@ export default function App() {
         setCameraMode('live');
         setFacingMode(requestedFacing);
         resetOfflineMotionBaseline();
-        // Automatically start every-1-second continuous camera watch AND fire first scan immediately
+        // Ensure 100% free on-device 80-object neural model is warm in RAM immediately
+        void ensureFreeNeuralVisionWarm().then((detector) => {
+          if (detector) setWebCachedModels(loadWebCachedModelStatuses());
+        });
+        // Automatically start every-1-second continuous camera watch AND fire instant first scan immediately
         setIsGuidanceActive(true);
         lastAutoSpokenKeyRef.current = '';
         speakMessage(
-          `Live ${requestedFacing === 'environment' ? 'rear' : 'front'} camera active. Scanning objects and route now.`,
+          `Live ${requestedFacing === 'environment' ? 'rear' : 'front'} camera active. Scanning now.`,
           { urgent: true, preferInstantLocal: true, logType: 'system' }
         );
         window.setTimeout(() => {
           void runSpatialScanRef.current?.({ manualTrigger: false, forceSpeak: true });
-        }, 280);
+        }, 160);
       } catch {
         const msg =
           'Camera permission was declined or no camera was detected. You can continue using test scenes or upload a photo.';
@@ -769,8 +779,8 @@ export default function App() {
       const ctx = canvas.getContext('2d', { willReadFrequently: true });
       if (!ctx) return null;
 
-      const maxW = fastMode ? 416 : 768;
-      const quality = fastMode ? 0.58 : 0.78;
+      const maxW = fastMode ? 320 : 768;
+      const quality = fastMode ? 0.5 : 0.78;
 
       if (cameraMode === 'live' && videoRef.current && videoRef.current.videoWidth > 0) {
         const vw = videoRef.current.videoWidth;
@@ -1061,7 +1071,9 @@ export default function App() {
     [activeMemoryId, memories, speakMessage]
   );
 
-  // Core spatial scan handler (Ultra-Fast ~1s Gemini Fast-Scan + Route Suggestion OR Instant Offline Local Vision)
+  // Core spatial scan handler:
+  // STAGE 1 (~35ms, 100% FREE on-device COCO-SSD Lite + Corridor CV) replies & speaks IMMEDIATELY with zero wait!
+  // STAGE 2 (non-blocking free Gemini Flash-Lite enrichment when online) adds doors/stairs/signs without ever stalling Stage 1!
   const runSpatialScan = useCallback(
     async (
       options: {
@@ -1072,7 +1084,7 @@ export default function App() {
       } = {}
     ) => {
       if (scanningLockRef.current) return;
-      // Fast-lane 416px JPEG capture (~14KB) for sub-second object + route recognition!
+      // Ultra-compact 320px capture (~7KB) for ~35ms local neural detection + sub-second free cloud enrichment
       const frame = captureCurrentFrame(true);
       if (!frame) {
         if (options.manualTrigger) {
@@ -1091,134 +1103,12 @@ export default function App() {
       const useOffline = options.forceOffline ?? offlineMode;
       const activeRoute = savedRoutes.find((r) => r.id === activeRouteId) ?? null;
       const activeStep = activeRoute?.steps[activeStepIndex] ?? null;
+      const heading = calibration.compassHeading ?? calibration.referenceBearing;
 
-      try {
-        let result: VisionAnalysisResult;
-
-        if (useOffline) {
-          result = await analyzeFrameWithLocalModel(frame.canvas, {
-            destination,
-            activeRoute,
-            activeStepIndex,
-            headingDegrees: calibration.compassHeading ?? calibration.referenceBearing,
-            localModel: audioSettings.localVisionModel,
-          });
-          // Offline automatic memory match check
-          const localMatch = findBestLocalPlaceMatch(frame.canvas, memories, {
-            lat: calibration.gpsLatitude,
-            lng: calibration.gpsLongitude,
-          });
-          if (localMatch) {
-            result.matchedMemoryName = localMatch.record.name;
-            setActiveMemoryId(localMatch.record.id);
-          }
-        } else {
-          // ALWAYS use fastScan lean schema (~0.9-1.4s) so BOTH manual Scan Path and 1s Live Camera reply fast!
-          const controller = new AbortController();
-          const safetyTimer = window.setTimeout(
-            () => controller.abort(),
-            options.manualTrigger ? 2600 : 2200
-          );
-          let res: Response;
-          try {
-            res = await fetch('/api/vision/analyze', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              signal: controller.signal,
-              body: JSON.stringify({
-                imageBase64: frame.dataUrl,
-                mimeType: 'image/jpeg',
-                destination:
-                  destination ||
-                  (activeStep ? `Step: ${activeStep.instruction}` : ''),
-                headingDegrees: calibration.compassHeading ?? calibration.referenceBearing,
-                latitude: calibration.gpsLatitude,
-                longitude: calibration.gpsLongitude,
-                liveStreetAddress: calibration.liveStreetAddress,
-                recalibrated: Boolean(options.recalibrated),
-                fastScan: true,
-                model: audioSettings.cloudVisionModel,
-                autoFailover: audioSettings.autoQuotaFailover,
-                language: activeLanguage.name,
-                savedPlacesSummary: [],
-              }),
-            });
-          } finally {
-            window.clearTimeout(safetyTimer);
-          }
-
-          if (!res.ok) {
-            const errPayload = (await res.json().catch(() => ({}))) as { error?: string };
-            throw new Error(errPayload.error || `Server error ${res.status}`);
-          }
-          result = (await res.json()) as VisionAnalysisResult;
-          void fetchModelRuntimeStatus();
-        }
-
-        // Enrich route suggestion with active GPS route step if loaded
-        if (activeStep && result.safestPathInstruction && !result.safestPathInstruction.toLowerCase().includes('step')) {
-          result = {
-            ...result,
-            destinationProgress: `Route step ${activeStepIndex + 1}: ${activeStep.instruction}`,
-          };
-        }
-
-        setAnalysis(result);
-        setLiveScanTicks((c) => c + 1);
-
-        // Automatically record newly visited spot to spatial location memory when enabled!
-        if (audioSettings.autoRecordMemory && options.manualTrigger) {
-          const matchedName = result.matchedMemoryName?.trim();
-          if (matchedName) {
-            const matchedRec = memories.find(
-              (m) => m.name.toLowerCase() === matchedName.toLowerCase()
-            );
-            if (matchedRec) {
-              setActiveMemoryId(matchedRec.id);
-              const updated = memories.map((m) =>
-                m.id === matchedRec.id
-                  ? { ...m, visitCount: m.visitCount + 1, lastVisitedAt: Date.now() }
-                  : m
-              );
-              setMemories(updated);
-              persistLocationMemories(updated);
-            }
-          } else {
-            const visual = extractVisualSignature(frame.canvas);
-            const autoLabel =
-              destination.trim()
-                ? `${result.environmentType === 'indoor' ? 'Indoor' : 'Outdoor'} near ${destination.trim().slice(0, 28)}`
-                : `${result.environmentType === 'indoor' ? 'Indoor Spot' : 'Outdoor Spot'} (${new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })})`;
-
-            const autoRec: LocationMemoryRecord = {
-              id: `auto-mem-${Date.now()}`,
-              name: autoLabel,
-              environment: result.environmentType ?? inferEnvironmentType(result.sceneSummary),
-              sceneSummary: result.sceneSummary,
-              recognizedObjects: result.visibleObjects
-                .slice(0, 6)
-                .map((o) => `${o.name} (${o.clockPosition})`),
-              navigationNotes: result.directionalTurnCue || result.safestPathInstruction,
-              headingDegrees: calibration.compassHeading ?? calibration.referenceBearing,
-              latitude: calibration.gpsLatitude,
-              longitude: calibration.gpsLongitude,
-              visualSignature: visual.signature,
-              thumbnailDataUrl: visual.thumbnailDataUrl,
-              visitCount: 1,
-              createdAt: Date.now(),
-              lastVisitedAt: Date.now(),
-              autoRecorded: true,
-            };
-            const updated = [
-              autoRec,
-              ...memories.filter((m) => m.name !== autoLabel),
-            ].slice(0, 35);
-            setMemories(updated);
-            persistLocationMemories(updated);
-            setActiveMemoryId(autoRec.id);
-          }
-        }
-
+      const emitVoiceReply = (
+        result: VisionAnalysisResult,
+        opts: { immediateForce: boolean; isCloudUpgrade?: boolean; localHadObjects?: boolean }
+      ) => {
         const primaryHazard =
           result.obstacles.find((o) => o.severity === 'high') || result.obstacles[0];
 
@@ -1228,7 +1118,7 @@ export default function App() {
             primaryHazard.severity,
             audioSettings
           );
-        } else if (options.manualTrigger || options.forceSpeak) {
+        } else if (opts.immediateForce && !opts.isCloudUpgrade) {
           audioEngine.playClearPathChime(audioSettings.spatialEarcons);
         }
 
@@ -1240,18 +1130,51 @@ export default function App() {
         const routeLine =
           result.safestPathInstruction &&
           result.safestPathInstruction.toLowerCase() !== result.urgentAlert.toLowerCase()
-            ? ` Route: ${result.safestPathInstruction}`
+            ? ` ${result.safestPathInstruction}`
             : '';
 
-        if (options.manualTrigger || options.forceSpeak) {
+        const topObjName = primaryHazard?.name || objectNames[0] || 'clear';
+        const sceneKey = `${result.urgencyLevel}:${result.safestPathDirection}:${topObjName.toLowerCase()}`;
+        const now = Date.now();
+        const sceneChanged = sceneKey !== lastAutoSpokenKeyRef.current;
+        const elapsed = now - lastAutoSpokenAtRef.current;
+        const currentlySpeaking = audioEngine.isSpeaking();
+
+        // If this is a background cloud upgrade, ONLY speak if it genuinely improves on what Stage 1 just said!
+        if (opts.isCloudUpgrade) {
+          const cloudAddsNewInfo =
+            !opts.localHadObjects ||
+            (sceneChanged && (isHazard || result.safestPathDirection !== 'straight'));
+          if (!cloudAddsNewInfo) return;
+          // Don't cut off mid-sentence unless cloud found a higher danger or manual scan had no local objects
+          if (currentlySpeaking && result.urgencyLevel !== 'danger' && opts.localHadObjects) return;
+
+          lastAutoSpokenKeyRef.current = sceneKey;
+          lastAutoSpokenAtRef.current = now;
           const objLead =
             objectNames.length > 0 &&
             !result.urgentAlert.toLowerCase().includes(objectNames[0].toLowerCase().split(' ')[0])
-              ? `Objects: ${objectNames.join(', ')}. `
+              ? `${objectNames.slice(0, 2).join(', ')}. `
+              : '';
+          speakMessage(`${objLead}${result.urgentAlert}${routeLine}`.trim(), {
+            urgent: result.urgencyLevel === 'danger' || !opts.localHadObjects,
+            preferInstantLocal: !liveJarvisActiveRef.current,
+            forceLiveSpeak: true,
+            logType: 'alert',
+            urgency: result.urgencyLevel,
+          });
+          return;
+        }
+
+        if (opts.immediateForce) {
+          const objLead =
+            objectNames.length > 0 &&
+            !result.urgentAlert.toLowerCase().includes(objectNames[0].toLowerCase().split(' ')[0])
+              ? `${objectNames.slice(0, 3).join(', ')}. `
               : '';
           const spoken = `${objLead}${result.urgentAlert}${routeLine}`.trim();
-          lastAutoSpokenKeyRef.current = `${result.urgencyLevel}:${result.safestPathDirection}:${objectNames[0] || 'clear'}`;
-          lastAutoSpokenAtRef.current = Date.now();
+          lastAutoSpokenKeyRef.current = sceneKey;
+          lastAutoSpokenAtRef.current = now;
           speakMessage(spoken, {
             urgent: true,
             preferInstantLocal: !liveJarvisActiveRef.current,
@@ -1259,84 +1182,208 @@ export default function App() {
             logType: 'alert',
             urgency: result.urgencyLevel,
           });
-        } else {
-          // Fast Every-1-Second Walk-Forward Speech Replay (Objects + Suggested Route):
-          const topObjName = primaryHazard?.name || objectNames[0] || 'clear';
-          const sceneKey = `${result.urgencyLevel}:${result.safestPathDirection}:${topObjName.toLowerCase()}`;
-          const now = Date.now();
-          const sceneChanged = sceneKey !== lastAutoSpokenKeyRef.current;
-          const elapsed = now - lastAutoSpokenAtRef.current;
-          const currentlySpeaking = audioEngine.isSpeaking();
+          return;
+        }
 
-          const shouldSpeakNow =
-            result.urgencyLevel === 'danger'
-              ? sceneChanged || elapsed >= 1400
-              : sceneChanged
-                ? !currentlySpeaking || isHazard
-                : elapsed >= (isHazard ? 2200 : 3500) && !currentlySpeaking;
+        // Continuous Live Camera instant reply: speak the moment a new object or direction is seen!
+        const shouldSpeakNow =
+          result.urgencyLevel === 'danger'
+            ? sceneChanged || elapsed >= 1300
+            : sceneChanged
+              ? !currentlySpeaking || isHazard
+              : elapsed >= (isHazard ? 2200 : 3500) && !currentlySpeaking;
 
-          if (shouldSpeakNow) {
-            lastAutoSpokenKeyRef.current = sceneKey;
-            lastAutoSpokenAtRef.current = now;
-            if (!primaryHazard && sceneChanged) {
-              audioEngine.playClearPathChime(audioSettings.spatialEarcons);
-            }
-            const fastSpoken = `${result.urgentAlert}${routeLine}`.trim();
-            speakMessage(fastSpoken, {
-              urgent: result.urgencyLevel === 'danger' || sceneChanged,
-              preferInstantLocal: !liveJarvisActiveRef.current,
-              forceLiveSpeak: sceneChanged || isHazard,
-              logType: 'alert',
-              urgency: result.urgencyLevel,
-            });
+        if (shouldSpeakNow) {
+          lastAutoSpokenKeyRef.current = sceneKey;
+          lastAutoSpokenAtRef.current = now;
+          if (!primaryHazard && sceneChanged) {
+            audioEngine.playClearPathChime(audioSettings.spatialEarcons);
           }
+          const fastSpoken = `${result.urgentAlert}${routeLine}`.trim();
+          speakMessage(fastSpoken, {
+            urgent: result.urgencyLevel === 'danger' || sceneChanged,
+            preferInstantLocal: !liveJarvisActiveRef.current,
+            forceLiveSpeak: sceneChanged || isHazard,
+            logType: 'alert',
+            urgency: result.urgencyLevel,
+          });
         }
-      } catch (err) {
-        const message = err instanceof Error ? err.message : 'Unable to reach vision service.';
-        if (options.manualTrigger) {
-          setApiNotice(message);
-        }
-        void fetchModelRuntimeStatus();
-        const localFallback = await analyzeFrameWithLocalModel(frame.canvas, {
+      };
+
+      let localHadNeuralObjects = false;
+
+      try {
+        // STAGE 1 (~15-45ms, 100% FREE ON-DEVICE): Identify objects & route immediately with ZERO network delay!
+        const instant = await analyzeFrameInstantFree(frame.canvas, {
           destination,
           activeRoute,
           activeStepIndex,
-          headingDegrees: calibration.compassHeading ?? calibration.referenceBearing,
-          localModel: audioSettings.localVisionModel,
+          headingDegrees: heading,
         });
-        setAnalysis(localFallback);
-        setLiveScanTicks((c) => c + 1);
-        const primaryHazard =
-          localFallback.obstacles.find((o) => o.severity === 'high') || localFallback.obstacles[0];
-        if (primaryHazard) {
-          audioEngine.playObstacleEarcon(primaryHazard.zone, primaryHazard.severity, audioSettings);
+        localHadNeuralObjects = instant.hasNeuralDetections;
+        let instantResult = instant.result;
+
+        if (activeStep && instantResult.safestPathInstruction) {
+          instantResult = {
+            ...instantResult,
+            destinationProgress: `Route step ${activeStepIndex + 1}: ${activeStep.instruction}`,
+          };
         }
-        const localIsHazard = localFallback.urgencyLevel !== 'clear';
-        const now = Date.now();
-        const localKey = `${localFallback.urgencyLevel}:${localFallback.safestPathDirection}:${primaryHazard?.name || 'clear'}`;
-        if (
-          options.manualTrigger ||
-          options.forceSpeak ||
-          localKey !== lastAutoSpokenKeyRef.current ||
-          now - lastAutoSpokenAtRef.current >= (localIsHazard ? 1800 : 3500)
-        ) {
-          lastAutoSpokenKeyRef.current = localKey;
-          lastAutoSpokenAtRef.current = now;
-          speakMessage(
-            `${localFallback.urgentAlert} Route: ${localFallback.safestPathInstruction}`,
-            {
-              urgent: true,
-              preferInstantLocal: true,
-              forceLiveSpeak: true,
-              logType: 'alert',
-              urgency: localFallback.urgencyLevel,
-            }
-          );
+
+        // Offline automatic memory match check (<5ms)
+        const localMatch = findBestLocalPlaceMatch(frame.canvas, memories, {
+          lat: calibration.gpsLatitude,
+          lng: calibration.gpsLongitude,
+        });
+        if (localMatch) {
+          instantResult = {
+            ...instantResult,
+            matchedMemoryName: localMatch.record.name,
+          };
+          setActiveMemoryId(localMatch.record.id);
+        }
+
+        // Update UI and speak IMMEDIATELY (~35ms from camera frame capture!)
+        setAnalysis(instantResult);
+        setLiveScanTicks((c) => c + 1);
+
+        // Always speak immediately on manual scan / camera open / neural object detection / live changes
+        emitVoiceReply(instantResult, {
+          immediateForce: Boolean(options.manualTrigger || options.forceSpeak),
+          isCloudUpgrade: false,
+          localHadObjects: localHadNeuralObjects,
+        });
+
+        // If user explicitly chose offline mode, stop right here — 100% local & already done!
+        if (useOffline) {
+          return;
         }
       } finally {
+        // Release local scan lock immediately (~45ms) so every-1-second live camera NEVER stalls!
         scanningLockRef.current = false;
         setIsScanning(false);
       }
+
+      // STAGE 2 (NON-BLOCKING FREE CLOUD ENRICHMENT):
+      // Spots structural things COCO-SSD doesn't have (stairs, doors, signs, curbs, room layout)
+      // without ever blocking the ~35ms instant loop!
+      const nowMs = Date.now();
+      const shouldRunCloudEnrich =
+        !cloudEnrichLockRef.current &&
+        (Boolean(options.manualTrigger || options.forceSpeak || options.recalibrated) ||
+          !localHadNeuralObjects ||
+          nowMs - lastCloudEnrichAtRef.current >= 2200);
+
+      if (!shouldRunCloudEnrich) {
+        return;
+      }
+
+      cloudEnrichLockRef.current = true;
+      lastCloudEnrichAtRef.current = nowMs;
+
+      void (async () => {
+        const controller = new AbortController();
+        const safetyTimer = window.setTimeout(() => controller.abort(), 2400);
+        try {
+          const res = await fetch('/api/vision/analyze', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            signal: controller.signal,
+            body: JSON.stringify({
+              imageBase64: frame.dataUrl,
+              mimeType: 'image/jpeg',
+              destination:
+                destination || (activeStep ? `Step: ${activeStep.instruction}` : ''),
+              headingDegrees: heading,
+              latitude: calibration.gpsLatitude,
+              longitude: calibration.gpsLongitude,
+              liveStreetAddress: calibration.liveStreetAddress,
+              recalibrated: Boolean(options.recalibrated),
+              fastScan: true,
+              model: audioSettings.cloudVisionModel,
+              autoFailover: audioSettings.autoQuotaFailover,
+              language: activeLanguage.name,
+              savedPlacesSummary: [],
+            }),
+          });
+          if (!res.ok) return;
+          let cloudResult = (await res.json()) as VisionAnalysisResult;
+          if (activeStep && cloudResult.safestPathInstruction) {
+            cloudResult = {
+              ...cloudResult,
+              destinationProgress: `Route step ${activeStepIndex + 1}: ${activeStep.instruction}`,
+            };
+          }
+
+          setAnalysis(cloudResult);
+          void fetchModelRuntimeStatus();
+
+          // Auto-record memory on manual scan if enabled
+          if (audioSettings.autoRecordMemory && options.manualTrigger) {
+            const matchedName = cloudResult.matchedMemoryName?.trim();
+            if (matchedName) {
+              const matchedRec = memories.find(
+                (m) => m.name.toLowerCase() === matchedName.toLowerCase()
+              );
+              if (matchedRec) {
+                setActiveMemoryId(matchedRec.id);
+                const updated = memories.map((m) =>
+                  m.id === matchedRec.id
+                    ? { ...m, visitCount: m.visitCount + 1, lastVisitedAt: Date.now() }
+                    : m
+                );
+                setMemories(updated);
+                persistLocationMemories(updated);
+              }
+            } else {
+              const visual = extractVisualSignature(frame.canvas);
+              const autoLabel = destination.trim()
+                ? `${cloudResult.environmentType === 'indoor' ? 'Indoor' : 'Outdoor'} near ${destination.trim().slice(0, 28)}`
+                : `${cloudResult.environmentType === 'indoor' ? 'Indoor Spot' : 'Outdoor Spot'} (${new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })})`;
+
+              const autoRec: LocationMemoryRecord = {
+                id: `auto-mem-${Date.now()}`,
+                name: autoLabel,
+                environment:
+                  cloudResult.environmentType ?? inferEnvironmentType(cloudResult.sceneSummary),
+                sceneSummary: cloudResult.sceneSummary,
+                recognizedObjects: cloudResult.visibleObjects
+                  .slice(0, 6)
+                  .map((o) => `${o.name} (${o.clockPosition})`),
+                navigationNotes:
+                  cloudResult.directionalTurnCue || cloudResult.safestPathInstruction,
+                headingDegrees: heading,
+                latitude: calibration.gpsLatitude,
+                longitude: calibration.gpsLongitude,
+                visualSignature: visual.signature,
+                thumbnailDataUrl: visual.thumbnailDataUrl,
+                visitCount: 1,
+                createdAt: Date.now(),
+                lastVisitedAt: Date.now(),
+                autoRecorded: true,
+              };
+              const updated = [
+                autoRec,
+                ...memories.filter((m) => m.name !== autoLabel),
+              ].slice(0, 35);
+              setMemories(updated);
+              persistLocationMemories(updated);
+              setActiveMemoryId(autoRec.id);
+            }
+          }
+
+          emitVoiceReply(cloudResult, {
+            immediateForce: false,
+            isCloudUpgrade: true,
+            localHadObjects: localHadNeuralObjects,
+          });
+        } catch {
+          // Stage 1 100% free on-device result ALREADY spoke immediately — ignore silent cloud timeout!
+        } finally {
+          window.clearTimeout(safetyTimer);
+          cloudEnrichLockRef.current = false;
+        }
+      })();
     },
     [
       activeLanguage.name,
