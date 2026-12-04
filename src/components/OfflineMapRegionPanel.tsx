@@ -14,6 +14,9 @@ import {
 import type {
   MapsGroundingResult,
   OfflineMapRegion,
+  RecordedObstaclePin,
+  RecordedSafeRoute,
+  RouteCoordinate,
   SavedRoute,
 } from '../types/navigation';
 import {
@@ -50,6 +53,19 @@ interface OfflineMapRegionPanelProps {
   onSearchMapsGrounding: (query: string, lat?: number, lng?: number) => void;
   onSpeakText: (text: string, urgent?: boolean) => void;
   onRequestCurrentGps: () => void;
+  recordedSafeRoutes?: RecordedSafeRoute[];
+  isRecordingSafeRoute?: boolean;
+  recordingPath?: RouteCoordinate[];
+  recordingObstacles?: RecordedObstaclePin[];
+  selectedSafeRouteId?: string | null;
+  activeReturnRouteId?: string | null;
+  onToggleRecordSafeRoute?: () => void;
+  onPinCurrentObstacle?: () => void;
+  onStartSafeReturn?: (route: RecordedSafeRoute) => void;
+  onStopSafeReturn?: () => void;
+  onSelectSafeRoute?: (routeId: string) => void;
+  onSpeakReturnBriefing?: (route: RecordedSafeRoute) => void;
+  onDeleteSafeRoute?: (routeId: string) => void;
 }
 
 export function OfflineMapRegionPanel({
@@ -72,6 +88,19 @@ export function OfflineMapRegionPanel({
   onSearchMapsGrounding,
   onSpeakText,
   onRequestCurrentGps,
+  recordedSafeRoutes,
+  isRecordingSafeRoute,
+  recordingPath,
+  recordingObstacles,
+  selectedSafeRouteId,
+  activeReturnRouteId,
+  onToggleRecordSafeRoute,
+  onPinCurrentObstacle,
+  onStartSafeReturn,
+  onStopSafeReturn,
+  onSelectSafeRoute,
+  onSpeakReturnBriefing,
+  onDeleteSafeRoute,
 }: OfflineMapRegionPanelProps) {
   const [selectedPresetId, setSelectedPresetId] = useState<string>(PRESET_MAP_REGIONS[0].id);
   const [customRegionName, setCustomRegionName] = useState<string>(PRESET_MAP_REGIONS[0].name);
@@ -174,6 +203,19 @@ export function OfflineMapRegionPanel({
           setTargetLat(Number(lat.toFixed(5)));
           setTargetLng(Number(lng.toFixed(5)));
         }}
+        recordedSafeRoutes={recordedSafeRoutes}
+        isRecordingSafeRoute={isRecordingSafeRoute}
+        recordingPath={recordingPath}
+        recordingObstacles={recordingObstacles}
+        selectedSafeRouteId={selectedSafeRouteId}
+        activeReturnRouteId={activeReturnRouteId}
+        onToggleRecordSafeRoute={onToggleRecordSafeRoute}
+        onPinCurrentObstacle={onPinCurrentObstacle}
+        onStartSafeReturn={onStartSafeReturn}
+        onStopSafeReturn={onStopSafeReturn}
+        onSelectSafeRoute={onSelectSafeRoute}
+        onSpeakReturnBriefing={onSpeakReturnBriefing}
+        onDeleteSafeRoute={onDeleteSafeRoute}
       />
 
       {/* Live Google Maps Grounding Place & Route Lookup */}

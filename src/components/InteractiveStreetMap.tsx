@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   BookmarkCheck,
   ChevronLeft,
   ChevronRight,
@@ -17,10 +18,23 @@ import {
   RotateCcw,
   Route,
   Search,
+  ShieldCheck,
   Trash2,
   Volume2,
 } from 'lucide-react';
-import type { RouteCoordinate, RouteWaypoint, SavedRoute } from '../types/navigation';
+import type {
+  RecordedObstaclePin,
+  RecordedSafeRoute,
+  RouteCoordinate,
+  RouteWaypoint,
+  SavedRoute,
+} from '../types/navigation';
+import {
+  buildReturnObstacleWarning,
+  buildReverseReturnPath,
+  computeRecordedPathMeters,
+  mirrorZoneForReturn,
+} from '../lib/recordedObstacleRoutes';
 import {
   cacheRouteTilesOffline,
   calculateBearingDegrees,
@@ -56,6 +70,20 @@ interface InteractiveStreetMapProps {
   onRequestCurrentGps: () => void;
   onSpeakText: (text: string, urgent?: boolean) => void;
   onCenterChanged?: (lat: number, lng: number) => void;
+  // Recorded Route + Obstacles for Safe Return Guidance
+  recordedSafeRoutes?: RecordedSafeRoute[];
+  isRecordingSafeRoute?: boolean;
+  recordingPath?: RouteCoordinate[];
+  recordingObstacles?: RecordedObstaclePin[];
+  selectedSafeRouteId?: string | null;
+  activeReturnRouteId?: string | null;
+  onToggleRecordSafeRoute?: () => void;
+  onPinCurrentObstacle?: () => void;
+  onStartSafeReturn?: (route: RecordedSafeRoute) => void;
+  onStopSafeReturn?: () => void;
+  onSelectSafeRoute?: (routeId: string) => void;
+  onSpeakReturnBriefing?: (route: RecordedSafeRoute) => void;
+  onDeleteSafeRoute?: (routeId: string) => void;
 }
 
 interface ComputedFreeRouteState {
@@ -98,6 +126,19 @@ export function InteractiveStreetMap({
   onRequestCurrentGps,
   onSpeakText,
   onCenterChanged,
+  recordedSafeRoutes = [],
+  isRecordingSafeRoute = false,
+  recordingPath = [],
+  recordingObstacles = [],
+  selectedSafeRouteId = null,
+  activeReturnRouteId = null,
+  onToggleRecordSafeRoute,
+  onPinCurrentObstacle,
+  onStartSafeReturn,
+  onStopSafeReturn,
+  onSelectSafeRoute,
+  onSpeakReturnBriefing,
+  onDeleteSafeRoute,
 }: InteractiveStreetMapProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const [viewportSize, setViewportSize] = useState({ width: 420, height: 320 });
@@ -832,6 +873,33 @@ export function InteractiveStreetMap({
     })
     .join(' ');
 
+  // Active recorded route & obstacles to display on map (live recording, active return trip, or selected saved safe route)
+  const activeReturnSafeRoute =
+    recordedSafeRoutes.find((r) => r.id === activeReturnRouteId) ?? null;
+  const highlightedSafeRoute =
+    activeReturnSafeRoute ??
+    recordedSafeRoutes.find((r) => r.id === selectedSafeRouteId) ??
+    null;
+
+  const displayedSafePath: RouteCoordinate[] = isRecordingSafeRoute
+    ? recordingPath
+    : activeReturnSafeRoute
+      ? buildReverseReturnPath(activeReturnSafeRoute)
+      : highlightedSafeRoute?.path ?? [];
+
+  const displayedSafeObstacles: RecordedObstaclePin[] = isRecordingSafeRoute
+    ? recordingObstacles
+    : highlightedSafeRoute?.obstacles ?? [];
+
+  const safePathPointsStr = displayedSafePath
+    .map((pt) => {
+      const p = projectToScreen(pt.lat, pt.lng);
+      return `${p.x.toFixed(1)},${p.y.toFixed(1)}`;
+    })
+    .join(' ');
+
+  const liveRecordingMeters = computeRecordedPathMeters(recordingPath);
+
   const osmDeepLink = `https://www.openstreetmap.org/#map=${Math.min(19, zoom)}/${mapCenter.lat.toFixed(6)}/${mapCenter.lng.toFixed(6)}`;
 
   const cycleLayerStyle = () => {
@@ -1151,6 +1219,117 @@ export function InteractiveStreetMap({
           );
         })}
 
+        {/* Recorded Safe Route Path Overlay (Emerald Outbound / Gold Reversed Safe Return) */}
+        {displayedSafePath.length >= 2 && (
+          <svg
+            aria-hidden="true"
+            width={viewportSize.width}
+            height={viewportSize.height}
+            className="pointer-events-none absolute inset-0 z-[12]"
+          >
+            <polyline
+              points={safePathPointsStr}
+              fill="none"
+              stroke="rgba(12,10,9,0.85)"
+              strokeWidth="9"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            />
+            <polyline
+              points={safePathPointsStr}
+              fill="none"
+              stroke={activeReturnSafeRoute ? '#F59E0B' : '#10B981'}
+              strokeWidth="5"
+              strokeDasharray={activeReturnSafeRoute ? '10 6' : undefined}
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            />
+          </svg>
+        )}
+
+        {/* Recorded Route Start (A) & Turn-Around (B) Markers */}
+        {displayedSafePath.length >= 1 && (() => {
+          const startPt = displayedSafePath[0];
+          const endPt = displayedSafePath[displayedSafePath.length - 1];
+          const startPos = projectToScreen(startPt.lat, startPt.lng);
+          const endPos =
+            displayedSafePath.length >= 2 ? projectToScreen(endPt.lat, endPt.lng) : null;
+          return (
+            <>
+              <div
+                style={{
+                  left: `${startPos.x}px`,
+                  top: `${startPos.y}px`,
+                  transform: 'translate(-50%, -50%)',
+                }}
+                className="pointer-events-none absolute z-[15] flex h-6 w-6 items-center justify-center rounded-full border-2 border-white bg-emerald-600 text-[10px] font-black text-white shadow-md"
+              >
+                {activeReturnSafeRoute ? 'B' : 'A'}
+              </div>
+              {endPos && (
+                <div
+                  style={{
+                    left: `${endPos.x}px`,
+                    top: `${endPos.y}px`,
+                    transform: 'translate(-50%, -50%)',
+                  }}
+                  className="pointer-events-none absolute z-[15] flex h-6 w-6 items-center justify-center rounded-full border-2 border-white bg-amber-500 text-[10px] font-black text-stone-950 shadow-md"
+                >
+                  {activeReturnSafeRoute ? 'A' : 'B'}
+                </div>
+              )}
+            </>
+          );
+        })()}
+
+        {/* Clickable Recorded Obstacle Warning Pins on the Map */}
+        {displayedSafeObstacles.map((pin) => {
+          const pos = projectToScreen(pin.lat, pin.lng);
+          if (
+            pos.x < -24 ||
+            pos.x > viewportSize.width + 24 ||
+            pos.y < -24 ||
+            pos.y > viewportSize.height + 24
+          ) {
+            return null;
+          }
+          const isReturn = Boolean(activeReturnSafeRoute);
+          const sideForUser = isReturn ? mirrorZoneForReturn(pin.zone) : pin.zone;
+          const badgeColor =
+            pin.severity === 'high'
+              ? 'bg-red-600 text-white ring-red-300/70'
+              : 'bg-orange-500 text-stone-950 ring-amber-200/80';
+
+          return (
+            <button
+              key={pin.id}
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                if (isReturn) {
+                  const warn = buildReturnObstacleWarning(pin);
+                  onSpeakText(warn.spokenMessage, true);
+                } else {
+                  onSpeakText(
+                    `Recorded obstacle: ${pin.name} on your ${sideForUser}. ${pin.avoidanceTip}`,
+                    true
+                  );
+                }
+              }}
+              title={`${pin.name} (${sideForUser}${isReturn ? ' on return' : ''})`}
+              aria-label={`Recorded obstacle ${pin.name} on ${sideForUser}. Tap to hear safe avoidance cue.`}
+              style={{
+                left: `${pos.x}px`,
+                top: `${pos.y}px`,
+                transform: 'translate(-50%, -50%)',
+              }}
+              className={`absolute z-[18] flex h-7 w-7 items-center justify-center rounded-full border-2 border-white ring-2 shadow-lg transition-transform hover:scale-110 cursor-pointer ${badgeColor}`}
+            >
+              <AlertTriangle className="h-3.5 w-3.5" aria-hidden="true" />
+            </button>
+          );
+        })}
+
         {/* Draft Pin Markers when plotting manually */}
         {draftPoints.length === 1 && (() => {
           const pos = projectToScreen(draftPoints[0].lat, draftPoints[0].lng);
@@ -1368,6 +1547,175 @@ export function InteractiveStreetMap({
           </button>
         </div>
       </div>
+
+      {/* Record Route & Obstacles for Safe Return Guidance (Dedicated Safety Module) */}
+      {onToggleRecordSafeRoute && (
+        <div className="rounded-2xl border border-emerald-500/35 bg-emerald-500/[0.06] p-3.5 space-y-3 dark:border-emerald-400/25 dark:bg-emerald-500/[0.08]">
+          <div className="flex flex-wrap items-start justify-between gap-2">
+            <div>
+              <div className="flex items-center gap-1.5">
+                <ShieldCheck className="h-4 w-4 text-emerald-600 dark:text-emerald-400 shrink-0" aria-hidden="true" />
+                <h3 className="font-display text-sm font-bold text-stone-950 dark:text-stone-50">
+                  Record Route &amp; Obstacles for Safe Return
+                </h3>
+              </div>
+              <p className="text-[11px] text-stone-600 dark:text-stone-300">
+                Records your walking path and pins every camera-detected obstacle on the map so coming back on the same way warns you in advance with left/right mirrored.
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={onToggleRecordSafeRoute}
+              aria-pressed={isRecordingSafeRoute}
+              className={`inline-flex min-h-[42px] flex-1 items-center justify-center gap-2 rounded-xl px-3.5 text-xs font-bold shadow-sm transition-colors cursor-pointer ${
+                isRecordingSafeRoute
+                  ? 'bg-red-600 text-white hover:bg-red-500'
+                  : 'bg-emerald-600 text-white hover:bg-emerald-500'
+              }`}
+            >
+              <Radio
+                className={`h-4 w-4 shrink-0 ${isRecordingSafeRoute ? 'animate-pulse' : ''}`}
+                aria-hidden="true"
+              />
+              <span>
+                {isRecordingSafeRoute
+                  ? `Stop & Save Safe Route (${recordingObstacles.length} obstacles · ${liveRecordingMeters}m)`
+                  : 'Start Recording Route & Obstacles'}
+              </span>
+            </button>
+
+            {isRecordingSafeRoute && onPinCurrentObstacle && (
+              <button
+                type="button"
+                onClick={onPinCurrentObstacle}
+                aria-label="Pin current camera obstacle onto the recorded route map"
+                className="inline-flex min-h-[42px] items-center justify-center gap-1.5 rounded-xl border border-amber-400 bg-amber-400/20 px-3 text-xs font-bold text-amber-950 hover:bg-amber-400/30 dark:text-amber-200 cursor-pointer"
+              >
+                <AlertTriangle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                <span>Pin Obstacle</span>
+              </button>
+            )}
+          </div>
+
+          {activeReturnSafeRoute && (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-400/70 bg-amber-400/15 px-3 py-2">
+              <div className="min-w-0">
+                <p className="text-xs font-bold text-amber-950 dark:text-amber-200 truncate">
+                  Safe Return Active: {activeReturnSafeRoute.name}
+                </p>
+                <p className="text-[11px] text-stone-700 dark:text-stone-300">
+                  Watching {activeReturnSafeRoute.obstacles.length} recorded obstacles (left/right mirrored for return).
+                </p>
+              </div>
+              {onStopSafeReturn && (
+                <button
+                  type="button"
+                  onClick={onStopSafeReturn}
+                  className="inline-flex min-h-[36px] items-center rounded-lg bg-stone-950 px-3 text-xs font-bold text-white hover:bg-stone-800 dark:bg-amber-400 dark:text-stone-950 cursor-pointer shrink-0"
+                >
+                  Stop Return
+                </button>
+              )}
+            </div>
+          )}
+
+          {recordedSafeRoutes.length > 0 && (
+            <ul className="space-y-2">
+              {recordedSafeRoutes.map((route) => {
+                const isReturning = route.id === activeReturnRouteId;
+                const isSelected = route.id === selectedSafeRouteId;
+                return (
+                  <li
+                    key={route.id}
+                    className={`rounded-xl border p-2.5 transition-colors ${
+                      isReturning
+                        ? 'border-amber-400 bg-amber-400/15'
+                        : isSelected
+                          ? 'border-emerald-500/60 bg-white dark:bg-white/[0.06]'
+                          : 'border-stone-200 bg-white/80 dark:border-white/10 dark:bg-white/[0.03]'
+                    }`}
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onSelectSafeRoute?.(route.id);
+                          if (route.path[0]) {
+                            setFollowLiveGps(false);
+                            setMapCenter({ lat: route.path[0].lat, lng: route.path[0].lng });
+                            setZoom(19);
+                          }
+                        }}
+                        className="min-w-0 flex-1 text-left cursor-pointer"
+                      >
+                        <p className="text-xs font-bold text-stone-950 dark:text-stone-50 truncate">
+                          {route.name}
+                        </p>
+                        <p className="font-mono text-[11px] tabular-nums text-stone-600 dark:text-stone-400">
+                          {route.totalMeters}m · {route.obstacles.length} obstacle{route.obstacles.length === 1 ? '' : 's'} · {route.path.length} pts
+                        </p>
+                      </button>
+
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        {onStartSafeReturn && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (isReturning) {
+                                onStopSafeReturn?.();
+                              } else {
+                                onStartSafeReturn(route);
+                                const backStart = route.path[route.path.length - 1] ?? route.path[0];
+                                if (backStart) {
+                                  setMapCenter({ lat: backStart.lat, lng: backStart.lng });
+                                  setZoom(20);
+                                }
+                              }
+                            }}
+                            className={`inline-flex min-h-[34px] items-center gap-1 rounded-lg px-2.5 text-[11px] font-bold cursor-pointer ${
+                              isReturning
+                                ? 'bg-amber-500 text-stone-950'
+                                : 'bg-stone-900 text-white hover:bg-stone-800 dark:bg-amber-400 dark:text-stone-950 dark:hover:bg-amber-300'
+                            }`}
+                          >
+                            <RotateCcw className="h-3 w-3 shrink-0" aria-hidden="true" />
+                            <span>{isReturning ? 'Returning' : 'Guide Back'}</span>
+                          </button>
+                        )}
+
+                        {onSpeakReturnBriefing && (
+                          <button
+                            type="button"
+                            onClick={() => onSpeakReturnBriefing(route)}
+                            aria-label={`Hear all recorded obstacles on return way for ${route.name}`}
+                            className="inline-flex min-h-[34px] w-[34px] items-center justify-center rounded-lg border border-stone-300 text-stone-700 hover:bg-stone-100 dark:border-white/15 dark:text-stone-200 dark:hover:bg-white/10 cursor-pointer"
+                          >
+                            <Volume2 className="h-3.5 w-3.5" aria-hidden="true" />
+                          </button>
+                        )}
+
+                        {onDeleteSafeRoute && (
+                          <button
+                            type="button"
+                            onClick={() => onDeleteSafeRoute(route.id)}
+                            aria-label={`Delete recorded safe route ${route.name}`}
+                            className="inline-flex min-h-[34px] w-[34px] items-center justify-center rounded-lg border border-stone-300 text-stone-600 hover:bg-red-500/10 hover:text-red-500 dark:border-white/15 dark:text-stone-300 cursor-pointer"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+        </div>
+      )}
 
       {/* Save Route Directly On Map (Preserves all Turn Steps, Bearings & Coordinates + Caches Offline Tiles!) */}
       <form

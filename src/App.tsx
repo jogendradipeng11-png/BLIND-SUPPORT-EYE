@@ -60,6 +60,13 @@ import {
   matchMemoryBySpokenQuery,
   persistLocationMemories,
 } from './lib/locationMemory';
+import {
+  buildReturnObstacleWarning,
+  computeRecordedPathMeters,
+  loadRecordedSafeRoutes,
+  mirrorZoneForReturn,
+  persistRecordedSafeRoutes,
+} from './lib/recordedObstacleRoutes';
 import type {
   AudioSettings,
   CalibrationState,
@@ -72,6 +79,8 @@ import type {
   MapsGroundingResult,
   ModelRuntimeStatus,
   OfflineMapRegion,
+  RecordedObstaclePin,
+  RecordedSafeRoute,
   RouteCoordinate,
   RouteWaypoint,
   SampleCameraScene,
@@ -196,6 +205,19 @@ export default function App() {
   });
   const lastGeocodedCoordRef = useRef<{ lat: number; lng: number; at: number } | null>(null);
   const lastReflexAlertAtRef = useRef<number>(0);
+
+  // Recorded Routes with Obstacles for Safe Return-Way Guidance
+  const [recordedSafeRoutes, setRecordedSafeRoutes] = useState<RecordedSafeRoute[]>(() =>
+    loadRecordedSafeRoutes()
+  );
+  const [isRecordingSafeRoute, setIsRecordingSafeRoute] = useState<boolean>(false);
+  const [recordingPath, setRecordingPath] = useState<RouteCoordinate[]>([]);
+  const [recordingObstacles, setRecordingObstacles] = useState<RecordedObstaclePin[]>([]);
+  const [selectedSafeRouteId, setSelectedSafeRouteId] = useState<string | null>(null);
+  const [activeReturnRouteId, setActiveReturnRouteId] = useState<string | null>(null);
+  const recordingStartedAtRef = useRef<number>(0);
+  const warnedReturnKeysRef = useRef<Set<string>>(new Set());
+  const returnStartedAwayFromStartRef = useRef<boolean>(false);
 
   // Multilingual Jarvis Voice, 62-Model Auto-Failover & Web-Cached Offline Models
   const [audioSettings, setAudioSettings] = useState<AudioSettings>({
@@ -661,6 +683,329 @@ export default function App() {
       navigator.geolocation.clearWatch(watchId);
     };
   }, [requestGpsFix, reverseGeocodeQuietly]);
+
+  // 1) Automatically record live GPS path breadcrumbs while Record Route & Obstacles is active
+  useEffect(() => {
+    if (!isRecordingSafeRoute || calibration.gpsLatitude === null || calibration.gpsLongitude === null) {
+      return;
+    }
+    const nextPt: RouteCoordinate = {
+      lat: Number(calibration.gpsLatitude.toFixed(6)),
+      lng: Number(calibration.gpsLongitude.toFixed(6)),
+    };
+    setRecordingPath((prev) => {
+      if (prev.length === 0) return [{ ...nextPt, label: 'Start' }];
+      const last = prev[prev.length - 1];
+      if (haversineDistanceMeters(last, nextPt) >= 2.5) {
+        return [...prev, nextPt];
+      }
+      return prev;
+    });
+  }, [calibration.gpsLatitude, calibration.gpsLongitude, isRecordingSafeRoute]);
+
+  // 2) Automatically pin every camera-detected obstacle onto the recorded route map while recording
+  useEffect(() => {
+    if (!isRecordingSafeRoute || !analysis || analysis.obstacles.length === 0) return;
+    const baseLat =
+      calibration.gpsLatitude ??
+      recordingPath[recordingPath.length - 1]?.lat ??
+      37.7897;
+    const baseLng =
+      calibration.gpsLongitude ??
+      recordingPath[recordingPath.length - 1]?.lng ??
+      -122.4014;
+
+    const topObstacles = analysis.obstacles.slice(0, 2);
+    setRecordingObstacles((prev) => {
+      const nextList = [...prev];
+      for (const obs of topObstacles) {
+        const cleanName = obs.name.trim();
+        if (!cleanName || cleanName.toLowerCase() === 'unknown') continue;
+        const alreadyPinnedNearby = nextList.some(
+          (existing) =>
+            existing.name.toLowerCase() === cleanName.toLowerCase() &&
+            haversineDistanceMeters(
+              { lat: existing.lat, lng: existing.lng },
+              { lat: baseLat, lng: baseLng }
+            ) < 4
+        );
+        if (!alreadyPinnedNearby) {
+          nextList.push({
+            id: `obs-pin-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+            name: cleanName,
+            lat: Number(baseLat.toFixed(6)),
+            lng: Number(baseLng.toFixed(6)),
+            zone: obs.zone,
+            severity: obs.severity,
+            distanceMeters: obs.distanceMeters,
+            avoidanceTip: obs.avoidanceTip || analysis.safestPathInstruction,
+            recordedAt: Date.now(),
+          });
+        }
+      }
+      return nextList.slice(-80);
+    });
+  }, [analysis, calibration.gpsLatitude, calibration.gpsLongitude, isRecordingSafeRoute, recordingPath]);
+
+  // 3) Live Safe Return-Way Proximity Monitor: alerts the user ahead of every recorded obstacle with Left/Right mirrored!
+  useEffect(() => {
+    if (!activeReturnRouteId || calibration.gpsLatitude === null || calibration.gpsLongitude === null) {
+      return;
+    }
+    const route = recordedSafeRoutes.find((r) => r.id === activeReturnRouteId);
+    if (!route) return;
+
+    const userPt = { lat: calibration.gpsLatitude, lng: calibration.gpsLongitude };
+    const startPt = route.path[0];
+    if (startPt) {
+      const distToStart = haversineDistanceMeters(userPt, startPt);
+      if (distToStart > 12) {
+        returnStartedAwayFromStartRef.current = true;
+      } else if (returnStartedAwayFromStartRef.current && distToStart <= 7) {
+        returnStartedAwayFromStartRef.current = false;
+        setActiveReturnRouteId(null);
+        audioEngine.playClearPathChime(audioSettings.spatialEarcons);
+        speakMessage(
+          `You have safely arrived back at the start of ${route.name}.`,
+          { urgent: true, forceLiveSpeak: true, logType: 'route' }
+        );
+        return;
+      }
+    }
+
+    for (const pin of route.obstacles) {
+      const dist = haversineDistanceMeters(userPt, { lat: pin.lat, lng: pin.lng });
+      const nearKey = `near:${pin.id}`;
+      const urgentKey = `urgent:${pin.id}`;
+
+      if (dist <= 5 && !warnedReturnKeysRef.current.has(urgentKey)) {
+        warnedReturnKeysRef.current.add(urgentKey);
+        warnedReturnKeysRef.current.add(nearKey);
+        const warning = buildReturnObstacleWarning(pin, dist);
+        audioEngine.playObstacleEarcon(warning.returnSide, 'high', audioSettings);
+        speakMessage(warning.spokenMessage, {
+          urgent: true,
+          forceLiveSpeak: true,
+          logType: 'alert',
+          urgency: 'danger',
+        });
+        break;
+      } else if (dist <= 12 && !warnedReturnKeysRef.current.has(nearKey)) {
+        warnedReturnKeysRef.current.add(nearKey);
+        const warning = buildReturnObstacleWarning(pin, dist);
+        audioEngine.playObstacleEarcon(warning.returnSide, 'medium', audioSettings);
+        speakMessage(warning.spokenMessage, {
+          urgent: true,
+          forceLiveSpeak: true,
+          logType: 'alert',
+          urgency: 'caution',
+        });
+        break;
+      }
+    }
+  }, [
+    activeReturnRouteId,
+    audioSettings,
+    calibration.gpsLatitude,
+    calibration.gpsLongitude,
+    recordedSafeRoutes,
+    speakMessage,
+  ]);
+
+  const handleToggleRecordSafeRoute = useCallback(() => {
+    if (isRecordingSafeRoute) {
+      // Stop and save the recorded route + all obstacle pins
+      const finalPath = [...recordingPath];
+      if (calibration.gpsLatitude !== null && calibration.gpsLongitude !== null) {
+        const endPt: RouteCoordinate = {
+          lat: Number(calibration.gpsLatitude.toFixed(6)),
+          lng: Number(calibration.gpsLongitude.toFixed(6)),
+          label: 'End',
+        };
+        if (
+          finalPath.length === 0 ||
+          haversineDistanceMeters(finalPath[finalPath.length - 1], endPt) >= 1
+        ) {
+          finalPath.push(endPt);
+        }
+      }
+      const totalMeters = computeRecordedPathMeters(finalPath);
+      const timeLabel = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+      const routeName = calibration.liveStreetAddress
+        ? `${calibration.liveStreetAddress.slice(0, 28)} (${timeLabel})`
+        : destination.trim()
+          ? `Path to ${destination.trim().slice(0, 24)} (${timeLabel})`
+          : `Recorded Safe Route (${timeLabel})`;
+
+      const newRoute: RecordedSafeRoute = {
+        id: `safe-route-${Date.now()}`,
+        name: routeName,
+        startedAt: recordingStartedAtRef.current || Date.now(),
+        endedAt: Date.now(),
+        totalMeters,
+        path: finalPath,
+        obstacles: recordingObstacles,
+      };
+
+      const updated = [newRoute, ...recordedSafeRoutes].slice(0, 25);
+      setRecordedSafeRoutes(updated);
+      persistRecordedSafeRoutes(updated);
+      setSelectedSafeRouteId(newRoute.id);
+      setIsRecordingSafeRoute(false);
+      setRecordingPath([]);
+      setRecordingObstacles([]);
+      audioEngine.playRecalibrationChime(audioSettings);
+      speakMessage(
+        `Saved ${newRoute.name} with ${newRoute.obstacles.length} recorded obstacles over ${totalMeters} meters. Tap Guide Back anytime to return safely along the same way.`,
+        { urgent: true, forceLiveSpeak: true, logType: 'route' }
+      );
+      return;
+    }
+
+    // Start fresh safe route + obstacle recording
+    requestGpsFix();
+    setActiveReturnRouteId(null);
+    recordingStartedAtRef.current = Date.now();
+    const initialPath: RouteCoordinate[] =
+      calibration.gpsLatitude !== null && calibration.gpsLongitude !== null
+        ? [
+            {
+              lat: Number(calibration.gpsLatitude.toFixed(6)),
+              lng: Number(calibration.gpsLongitude.toFixed(6)),
+              label: 'Start',
+            },
+          ]
+        : [];
+    setRecordingPath(initialPath);
+    setRecordingObstacles([]);
+    setIsRecordingSafeRoute(true);
+    setIsGuidanceActive(true);
+    speakMessage(
+      'Recording your route and all obstacles on the map now. Walk normally; every obstacle the camera sees will be pinned so you can return safely on the same way.',
+      { urgent: true, forceLiveSpeak: true, logType: 'route' }
+    );
+  }, [
+    audioSettings,
+    calibration.gpsLatitude,
+    calibration.gpsLongitude,
+    calibration.liveStreetAddress,
+    destination,
+    isRecordingSafeRoute,
+    recordedSafeRoutes,
+    recordingObstacles,
+    recordingPath,
+    requestGpsFix,
+    speakMessage,
+  ]);
+
+  const handlePinCurrentObstacle = useCallback(() => {
+    const lat = calibration.gpsLatitude ?? recordingPath[recordingPath.length - 1]?.lat ?? null;
+    const lng = calibration.gpsLongitude ?? recordingPath[recordingPath.length - 1]?.lng ?? null;
+    if (lat === null || lng === null) {
+      requestGpsFix();
+      speakMessage('Waiting for GPS location to pin this obstacle on the map.', {
+        urgent: true,
+        forceLiveSpeak: true,
+      });
+      return;
+    }
+    const topObs = analysis?.obstacles[0];
+    const topObj = analysis?.visibleObjects[0];
+    const pin: RecordedObstaclePin = {
+      id: `manual-obs-${Date.now()}`,
+      name: topObs?.name || topObj?.name || 'Marked Obstacle',
+      lat: Number(lat.toFixed(6)),
+      lng: Number(lng.toFixed(6)),
+      zone: topObs?.zone || topObj?.zone || 'center',
+      severity: topObs?.severity || 'high',
+      distanceMeters: topObs?.distanceMeters || 2,
+      avoidanceTip: topObs?.avoidanceTip || analysis?.safestPathInstruction || 'Step carefully around this marked spot.',
+      recordedAt: Date.now(),
+    };
+    setRecordingObstacles((prev) => [...prev, pin]);
+    audioEngine.playObstacleEarcon(pin.zone, 'medium', audioSettings);
+    speakMessage(
+      `Pinned ${pin.name} on your ${pin.zone} onto your recorded route map.`,
+      { urgent: true, forceLiveSpeak: true, logType: 'alert' }
+    );
+  }, [
+    analysis,
+    audioSettings,
+    calibration.gpsLatitude,
+    calibration.gpsLongitude,
+    recordingPath,
+    requestGpsFix,
+    speakMessage,
+  ]);
+
+  const handleStartSafeReturn = useCallback(
+    (route: RecordedSafeRoute) => {
+      setIsRecordingSafeRoute(false);
+      setSelectedSafeRouteId(route.id);
+      setActiveReturnRouteId(route.id);
+      warnedReturnKeysRef.current = new Set();
+      returnStartedAwayFromStartRef.current = false;
+      setIsGuidanceActive(true);
+      requestGpsFix();
+      const firstReturnObs = [...route.obstacles].reverse()[0];
+      const firstCue = firstReturnObs
+        ? ` First recorded obstacle coming back: ${firstReturnObs.name} on your ${mirrorZoneForReturn(firstReturnObs.zone)}.`
+        : ' No obstacles were recorded on this path.';
+      speakMessage(
+        `Safe return guidance started for ${route.name}. Left and right sides are mirrored for your way back.${firstCue}`,
+        { urgent: true, forceLiveSpeak: true, logType: 'route' }
+      );
+    },
+    [requestGpsFix, speakMessage]
+  );
+
+  const handleStopSafeReturn = useCallback(() => {
+    setActiveReturnRouteId(null);
+    warnedReturnKeysRef.current = new Set();
+    speakMessage('Safe return guidance stopped.', {
+      urgent: true,
+      forceLiveSpeak: true,
+      logType: 'route',
+    });
+  }, [speakMessage]);
+
+  const handleSpeakReturnBriefing = useCallback(
+    (route: RecordedSafeRoute) => {
+      if (route.obstacles.length === 0) {
+        speakMessage(
+          `Return briefing for ${route.name}: zero obstacles were recorded along this ${route.totalMeters} meter route. Walk back steadily while live camera watches ahead.`,
+          { urgent: true, forceLiveSpeak: true, logType: 'route' }
+        );
+        return;
+      }
+      const reversed = [...route.obstacles].reverse().slice(0, 6);
+      const summaryItems = reversed.map((pin, idx) => {
+        const side = mirrorZoneForReturn(pin.zone);
+        return `${idx + 1}, ${pin.name} on your ${side}`;
+      });
+      speakMessage(
+        `Safe return briefing for ${route.name}, ${route.obstacles.length} recorded obstacles coming back: ${summaryItems.join('; ')}.`,
+        { urgent: true, forceLiveSpeak: true, logType: 'route' }
+      );
+    },
+    [speakMessage]
+  );
+
+  const handleDeleteSafeRoute = useCallback(
+    (routeId: string) => {
+      const updated = recordedSafeRoutes.filter((r) => r.id !== routeId);
+      setRecordedSafeRoutes(updated);
+      persistRecordedSafeRoutes(updated);
+      if (selectedSafeRouteId === routeId) setSelectedSafeRouteId(null);
+      if (activeReturnRouteId === routeId) setActiveReturnRouteId(null);
+      speakMessage('Deleted recorded safe route from map storage.', {
+        urgent: true,
+        forceLiveSpeak: true,
+        logType: 'route',
+      });
+    },
+    [activeReturnRouteId, recordedSafeRoutes, selectedSafeRouteId, speakMessage]
+  );
 
   // Auto-load previously preferred cached Local LLM cleanly when offline mode starts (if cached)
   useEffect(() => {
@@ -4065,6 +4410,19 @@ export default function App() {
                 speakMessage(text, { urgent: true });
               }}
               onExplainAllButtons={handleExplainAllButtons}
+              recordedSafeRoutes={recordedSafeRoutes}
+              isRecordingSafeRoute={isRecordingSafeRoute}
+              recordingPath={recordingPath}
+              recordingObstacles={recordingObstacles}
+              selectedSafeRouteId={selectedSafeRouteId}
+              activeReturnRouteId={activeReturnRouteId}
+              onToggleRecordSafeRoute={handleToggleRecordSafeRoute}
+              onPinCurrentObstacle={handlePinCurrentObstacle}
+              onStartSafeReturn={handleStartSafeReturn}
+              onStopSafeReturn={handleStopSafeReturn}
+              onSelectSafeRoute={setSelectedSafeRouteId}
+              onSpeakReturnBriefing={handleSpeakReturnBriefing}
+              onDeleteSafeRoute={handleDeleteSafeRoute}
             />
           </div>
         </div>

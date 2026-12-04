@@ -39,6 +39,9 @@ import type {
   ModelRuntimeStatus,
   OfflineMapRegion,
   PathDirection,
+  RecordedObstaclePin,
+  RecordedSafeRoute,
+  RouteCoordinate,
   SavedRoute,
   SpatialZone,
   VisionAnalysisResult,
@@ -135,6 +138,20 @@ interface SurroundingsPanelProps {
   lastAiActionLabel: string | null;
   onReplayAlert: () => void;
   onExplainAllButtons: () => void;
+  // Recorded Route + Obstacles for Safe Return
+  recordedSafeRoutes?: RecordedSafeRoute[];
+  isRecordingSafeRoute?: boolean;
+  recordingPath?: RouteCoordinate[];
+  recordingObstacles?: RecordedObstaclePin[];
+  selectedSafeRouteId?: string | null;
+  activeReturnRouteId?: string | null;
+  onToggleRecordSafeRoute?: () => void;
+  onPinCurrentObstacle?: () => void;
+  onStartSafeReturn?: (route: RecordedSafeRoute) => void;
+  onStopSafeReturn?: () => void;
+  onSelectSafeRoute?: (routeId: string) => void;
+  onSpeakReturnBriefing?: (route: RecordedSafeRoute) => void;
+  onDeleteSafeRoute?: (routeId: string) => void;
 }
 
 function getSideDirectionMeta(dir: PathDirection) {
@@ -235,6 +252,19 @@ export function SurroundingsPanel({
   lastAiActionLabel,
   onReplayAlert,
   onExplainAllButtons,
+  recordedSafeRoutes,
+  isRecordingSafeRoute,
+  recordingPath,
+  recordingObstacles,
+  selectedSafeRouteId,
+  activeReturnRouteId,
+  onToggleRecordSafeRoute,
+  onPinCurrentObstacle,
+  onStartSafeReturn,
+  onStopSafeReturn,
+  onSelectSafeRoute,
+  onSpeakReturnBriefing,
+  onDeleteSafeRoute,
 }: SurroundingsPanelProps) {
   const [questionInput, setQuestionInput] = useState('');
   const [zoneFilter, setZoneFilter] = useState<'all' | SpatialZone>('all');
@@ -1098,6 +1128,19 @@ export function SurroundingsPanel({
                   onSearchMapsGrounding={onSearchMapsGrounding}
                   onSpeakText={onSpeakText}
                   onRequestCurrentGps={onRequestCurrentGps}
+                  recordedSafeRoutes={recordedSafeRoutes}
+                  isRecordingSafeRoute={isRecordingSafeRoute}
+                  recordingPath={recordingPath}
+                  recordingObstacles={recordingObstacles}
+                  selectedSafeRouteId={selectedSafeRouteId}
+                  activeReturnRouteId={activeReturnRouteId}
+                  onToggleRecordSafeRoute={onToggleRecordSafeRoute}
+                  onPinCurrentObstacle={onPinCurrentObstacle}
+                  onStartSafeReturn={onStartSafeReturn}
+                  onStopSafeReturn={onStopSafeReturn}
+                  onSelectSafeRoute={onSelectSafeRoute}
+                  onSpeakReturnBriefing={onSpeakReturnBriefing}
+                  onDeleteSafeRoute={onDeleteSafeRoute}
                 />
 
                 {/* Saved & Auto-Completed Offline Routes */}

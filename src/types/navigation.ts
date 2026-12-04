@@ -153,6 +153,28 @@ export interface SavedRoute {
   steps: RouteWaypoint[];
 }
 
+export interface RecordedObstaclePin {
+  id: string;
+  name: string;
+  lat: number;
+  lng: number;
+  zone: SpatialZone; // Side encountered while walking outbound (left | center | right)
+  severity: SeverityLevel;
+  distanceMeters: number;
+  avoidanceTip: string;
+  recordedAt: number;
+}
+
+export interface RecordedSafeRoute {
+  id: string;
+  name: string;
+  startedAt: number;
+  endedAt: number;
+  totalMeters: number;
+  path: RouteCoordinate[];
+  obstacles: RecordedObstaclePin[];
+}
+
 export interface OfflineMapRegion {
   id: string;
   name: string;
