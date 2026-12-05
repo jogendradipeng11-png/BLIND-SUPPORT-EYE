@@ -116,6 +116,8 @@ export class GeminiLiveJarvisClient {
   private speechStreakFrames = 0;
   private suppressStaleTurnAudio = false;
   private suppressReleaseTimer: number | null = null;
+  private pendingContextMessage: { text: string; shouldSpeak: boolean } | null = null;
+  private droppedAudioWhileSuspended = false;
   private options: LiveJarvisStartOptions | null = null;
 
   public isActive(): boolean {
@@ -131,7 +133,18 @@ export class GeminiLiveJarvisClient {
       void this.inputCtx.resume().catch(() => {});
     }
     if (this.outputCtx && this.outputCtx.state === 'suspended') {
-      void this.outputCtx.resume().catch(() => {});
+      void this.outputCtx
+        .resume()
+        .then(() => {
+          if (this.droppedAudioWhileSuspended && this.isReadyConnected()) {
+            this.droppedAudioWhileSuspended = false;
+            this.sendContextUpdate(
+              'Audio is now unlocked. Briefly greet the user in 1 short sentence and describe what you see ahead in the live camera right now.',
+              true
+            );
+          }
+        })
+        .catch(() => {});
     }
   }
 
@@ -188,7 +201,9 @@ export class GeminiLiveJarvisClient {
     if (this.suppressStaleTurnAudio) return;
     if (!this.outputCtx) return;
     if (this.outputCtx.state === 'suspended') {
-      void this.outputCtx.resume();
+      this.droppedAudioWhileSuspended = true;
+      void this.outputCtx.resume().catch(() => {});
+      return;
     }
 
     const float32 = base64Pcm24kToFloat32(base64Pcm);
@@ -224,12 +239,19 @@ export class GeminiLiveJarvisClient {
   }
 
   public sendContextUpdate(text: string, shouldSpeak = true) {
-    if (!this.isReadyConnected() || !text.trim()) return;
+    const clean = text.trim();
+    if (!clean) return;
+    if (!this.isReadyConnected()) {
+      if (this.status === 'connecting') {
+        this.pendingContextMessage = { text: clean, shouldSpeak };
+      }
+      return;
+    }
     try {
       this.ws?.send(
         JSON.stringify({
           type: 'text',
-          text: text.trim(),
+          text: clean,
           turnComplete: shouldSpeak,
         })
       );
@@ -276,10 +298,17 @@ export class GeminiLiveJarvisClient {
 
       this.inputCtx = new AudioCtxCtor({ sampleRate: 16000 });
       this.outputCtx = new AudioCtxCtor({ sampleRate: 24000 });
-      await Promise.all([
-        this.inputCtx.state === 'suspended' ? this.inputCtx.resume() : Promise.resolve(),
-        this.outputCtx.state === 'suspended' ? this.outputCtx.resume() : Promise.resolve(),
-      ]);
+      this.droppedAudioWhileSuspended = false;
+
+      // Never hang if browser suspends AudioContext before the first tap on auto-start!
+      const tryResumeQuick = (ctx: AudioContext) =>
+        ctx.state === 'suspended'
+          ? Promise.race([
+              ctx.resume().catch(() => {}),
+              new Promise<void>((r) => window.setTimeout(r, 250)),
+            ])
+          : Promise.resolve();
+      await Promise.all([tryResumeQuick(this.inputCtx), tryResumeQuick(this.outputCtx)]);
 
       // 2. Connect WebSocket to server-side Gemini Live bridge
       const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -490,11 +519,17 @@ export class GeminiLiveJarvisClient {
       sendCurrentVideoFrame();
       this.videoTimer = window.setInterval(sendCurrentVideoFrame, 1000);
 
-      // Greet immediately so the user hears the real human Jarvis voice right away
-      this.sendContextUpdate(
-        options.customGreeting ||
-          'Say a very brief 1-sentence warm human Jarvis greeting confirming you can see the live camera and are ready to guide or answer anything right now.'
-      );
+      // Greet immediately (or flush any queued action/instruction received while connecting)
+      if (this.pendingContextMessage) {
+        const queued = this.pendingContextMessage;
+        this.pendingContextMessage = null;
+        this.sendContextUpdate(queued.text, queued.shouldSpeak);
+      } else {
+        this.sendContextUpdate(
+          options.customGreeting ||
+            'Say a very brief 1-sentence warm human Jarvis greeting confirming live camera is open and you are watching the path and ready to guide or answer anything right now.'
+        );
+      }
 
       return true;
     } catch (err) {
@@ -509,6 +544,8 @@ export class GeminiLiveJarvisClient {
   public stop() {
     this.isReady = false;
     this.suppressStaleTurnAudio = false;
+    this.droppedAudioWhileSuspended = false;
+    this.pendingContextMessage = null;
     this.speechStreakFrames = 0;
     this.clearSuppressTimer();
     if (this.videoTimer !== null) {

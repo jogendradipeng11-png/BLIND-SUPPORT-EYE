@@ -205,8 +205,8 @@ export default function App() {
   const armedButtonRef = useRef<HTMLButtonElement | null>(null);
   const armedResetTimerRef = useRef<number | null>(null);
 
-  // Camera & visual source state
-  const [cameraMode, setCameraMode] = useState<CameraSourceMode>('sample');
+  // Camera & visual source state — start directly in Live Camera mode on app open
+  const [cameraMode, setCameraMode] = useState<CameraSourceMode>('live');
   const [activeSample, setActiveSample] = useState<SampleCameraScene>(SAMPLE_CAMERA_SCENES[0]);
   const [uploadedImageUrl, setUploadedImageUrl] = useState<string | null>(null);
   const [facingMode, setFacingMode] = useState<'environment' | 'user'>('environment');
@@ -467,25 +467,21 @@ export default function App() {
       if (options?.logType) {
         appendLog(options.logType, text, options.urgency);
       }
-      // AI Live Jarvis is the SINGLE unified voice handling ALL spoken instructions (camera, lens, route, Q&A)
-      if (liveJarvisActiveRef.current) {
-        if (urgent || options?.forceLiveSpeak) {
-          const spokenLang = options?.overrideLanguageName ?? activeLanguage.name;
-          geminiLiveJarvis.sendContextUpdate(
-            `Speak strictly in ${spokenLang}. Tell the user this instruction clearly right now in 1 short sentence: ${text}`,
-            true
-          );
+      // AI Live Human Jarvis is the ONLY voice online — NO separate camera/browser voice!
+      if (!offlineMode) {
+        if (liveJarvisActiveRef.current || geminiLiveJarvis.isActive()) {
+          if (urgent || options?.forceLiveSpeak) {
+            const spokenLang = options?.overrideLanguageName ?? activeLanguage.name;
+            geminiLiveJarvis.sendContextUpdate(
+              `Speak strictly in ${spokenLang}. Tell the user this instruction clearly right now in 1 short sentence: ${text}`,
+              true
+            );
+          }
         }
         return;
       }
 
-      // Separate camera instruction voice is REMOVED online: AI Jarvis handles camera instructions while speaking!
-      // (Keep local speech active only if user explicitly switched into Offline Mode.)
-      if (options?.cameraInstruction && !offlineMode) {
-        return;
-      }
-
-      // Pause active mic while ClearWay speaks so fallback Hands-Free Voice never hears its own echo
+      // Offline-only fallback speech (only when device has no internet for Live Jarvis)
       clearRestartListenTimer();
       isAssistantSpeakingRef.current = true;
       setIsAssistantSpeaking(true);
@@ -1208,37 +1204,49 @@ export default function App() {
       opts?: { silentOnFail?: boolean }
     ) => {
       setCameraError(null);
+      // Stop any separate camera/browser voice immediately — ONLY Live Human Jarvis controls all speech!
+      audioEngine.stopSpeech();
+
       if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
         const msg =
           'Live camera is not available in this browser context. Using interactive street and indoor test scenes instead.';
         setCameraError(msg);
-        if (!opts?.silentOnFail) {
-          speakMessage(msg, { urgent: true, logType: 'system' });
-        }
+        setCameraMode('sample');
         return;
       }
 
       stopLiveCamera();
       try {
-        const stream = await navigator.mediaDevices.getUserMedia({
-          video: {
-            facingMode: { ideal: requestedFacing },
-            width: { ideal: 1280 },
-            height: { ideal: 720 },
-          },
-          audio: false,
-        });
-        mediaStreamRef.current = stream;
-        if (videoRef.current) {
-          videoRef.current.srcObject = stream;
-          await videoRef.current.play();
+        let stream: MediaStream;
+        try {
+          stream = await navigator.mediaDevices.getUserMedia({
+            video: {
+              facingMode: { ideal: requestedFacing },
+              width: { ideal: 1280 },
+              height: { ideal: 720 },
+            },
+            audio: false,
+          });
+        } catch {
+          // Fallback to default available camera (e.g. desktop webcam without rear facingMode)
+          stream = await navigator.mediaDevices.getUserMedia({
+            video: true,
+            audio: false,
+          });
         }
+
+        mediaStreamRef.current = stream;
         setCameraMode('live');
         setFacingMode(requestedFacing);
         resetOfflineMotionBaseline();
-
-        // Stop any separate camera/browser voice immediately — AI Live Human Jarvis handles ALL speech!
         audioEngine.stopSpeech();
+
+        if (videoRef.current) {
+          videoRef.current.srcObject = stream;
+          videoRef.current.muted = true;
+          videoRef.current.playsInline = true;
+          void videoRef.current.play().catch(() => {});
+        }
 
         // Ensure 100% free on-device 80-object neural model is warm in RAM immediately
         void ensureFreeNeuralVisionWarm().then((detector) => {
@@ -1249,26 +1257,29 @@ export default function App() {
         setIsGuidanceActive(true);
         lastAutoSpokenKeyRef.current = '';
 
-        // Automatically turn ON Live Human Jarvis voice & instructions whenever Live Camera opens!
+        // Automatically turn ON Live Human Jarvis voice & instructions immediately when Live Camera opens!
         if (!offlineMode && !liveJarvisActiveRef.current && !geminiLiveJarvis.isActive()) {
           handsFreeVoiceRef.current = true;
           setHandsFreeVoice(true);
           pendingAutoJarvisOnGestureRef.current = true;
-          window.setTimeout(() => {
-            if (handsFreeVoiceRef.current && !liveJarvisActiveRef.current && !geminiLiveJarvis.isActive()) {
-              startLiveJarvisSessionRef.current?.();
-            }
-          }, 120);
+          startLiveJarvisSessionRef.current?.();
         }
 
         window.setTimeout(() => {
           void runSpatialScanRef.current?.({ manualTrigger: false, forceSpeak: true });
-        }, 200);
+        }, 250);
       } catch {
         const msg =
-          'Camera permission was declined or no camera was detected. You can continue using test scenes or upload a photo.';
+          'Camera permission was declined or no camera was detected. Tap Live Camera to retry, or use test scenes.';
         setCameraError(msg);
         setCameraMode('sample');
+        // Still auto-start Live Human Jarvis even if camera permission is pending/denied so Jarvis can guide the user!
+        if (!offlineMode && !liveJarvisActiveRef.current && !geminiLiveJarvis.isActive()) {
+          handsFreeVoiceRef.current = true;
+          setHandsFreeVoice(true);
+          pendingAutoJarvisOnGestureRef.current = true;
+          startLiveJarvisSessionRef.current?.();
+        }
         if (!opts?.silentOnFail) {
           speakMessage(msg, { urgent: true, logType: 'system' });
         }
@@ -1277,25 +1288,35 @@ export default function App() {
     [facingMode, offlineMode, speakMessage, stopLiveCamera]
   );
 
+  // Guarantee <video> element always stays bound to the active MediaStream whenever cameraMode is 'live'
+  useEffect(() => {
+    if (cameraMode === 'live' && mediaStreamRef.current && videoRef.current) {
+      if (videoRef.current.srcObject !== mediaStreamRef.current) {
+        videoRef.current.srcObject = mediaStreamRef.current;
+      }
+      void videoRef.current.play().catch(() => {});
+    }
+  }, [cameraMode]);
+
   useEffect(() => {
     startLiveCameraRef.current = startLiveCamera;
   }, [startLiveCamera]);
 
-  // Automatically open Live Camera (which also starts Live Human Jarvis & instructions) as soon as the app opens
+  // Automatically open Live Camera directly (and auto-on Live Human Jarvis) the instant the app opens!
   useEffect(() => {
     if (autoOpenedCameraRef.current) return;
     autoOpenedCameraRef.current = true;
-    const timer = window.setTimeout(() => {
-      void startLiveCameraRef.current?.('environment', { silentOnFail: true });
-    }, 180);
-    return () => window.clearTimeout(timer);
+    void startLiveCameraRef.current?.('environment', { silentOnFail: true });
   }, []);
 
-  // Ensure browser AudioContext & Live Human Jarvis unlock cleanly on first tap/key if browser autoplay paused audio on open
+  // Ensure browser AudioContext, <video> playback & Live Human Jarvis unlock cleanly on first tap/key if browser autoplay paused audio on open
   useEffect(() => {
     const handleFirstGesture = () => {
       audioEngine.unlockAudioContexts();
       geminiLiveJarvis.ensureAudioUnlocked();
+      if (cameraMode === 'live' && videoRef.current && mediaStreamRef.current && videoRef.current.paused) {
+        void videoRef.current.play().catch(() => {});
+      }
       if (
         pendingAutoJarvisOnGestureRef.current &&
         !offlineMode &&
@@ -1313,7 +1334,7 @@ export default function App() {
       window.removeEventListener('pointerdown', handleFirstGesture);
       window.removeEventListener('keydown', handleFirstGesture);
     };
-  }, [offlineMode]);
+  }, [cameraMode, offlineMode]);
 
   // Capture current visible camera/image frame onto offscreen canvas
   // fastMode=true uses compact 416px JPEG (0.58 quality, ~14KB) for sub-second every-1-second identification!
