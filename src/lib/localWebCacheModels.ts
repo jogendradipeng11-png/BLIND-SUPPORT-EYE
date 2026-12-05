@@ -441,9 +441,115 @@ export async function analyzeFrameWithLocalModel(
 }
 
 /**
+ * Fast (<6ms) on-device close-wall & close-barrier detector (~3 feet / 0.9m ahead).
+ * Detects both flat painted walls filling the center frame (very uniform surface + flat floor depth)
+ * and dense textured walls/doors/barriers occupying both upper and lower center view.
+ */
+function detectCloseWallWithinThreeFeet(canvas: HTMLCanvasElement): {
+  isCloseWall: boolean;
+  distanceFeet: number;
+  label: string;
+} {
+  const sampleW = 80;
+  const sampleH = 45;
+  const off = document.createElement('canvas');
+  off.width = sampleW;
+  off.height = sampleH;
+  const ctx = off.getContext('2d', { willReadFrequently: true });
+  if (!ctx) return { isCloseWall: false, distanceFeet: 10, label: '' };
+
+  ctx.drawImage(canvas, 0, 0, sampleW, sampleH);
+  const { data } = ctx.getImageData(0, 0, sampleW, sampleH);
+  const luma = new Uint8ClampedArray(sampleW * sampleH);
+  for (let i = 0, p = 0; i < luma.length; i++, p += 4) {
+    luma[i] = Math.round(0.299 * data[p] + 0.587 * data[p + 1] + 0.114 * data[p + 2]);
+  }
+
+  const x0 = Math.floor(sampleW * 0.2);
+  const x1 = Math.floor(sampleW * 0.8);
+  const y0 = Math.floor(sampleH * 0.18);
+  const y1 = Math.floor(sampleH * 0.84);
+  const yMid = Math.floor((y0 + y1) / 2);
+
+  let sum = 0;
+  let sumSq = 0;
+  let count = 0;
+  let topSum = 0;
+  let topCount = 0;
+  let bottomSum = 0;
+  let bottomCount = 0;
+  let edgeSum = 0;
+  let upperEdgeSum = 0;
+  let lowerEdgeSum = 0;
+  let upperEdgeCount = 0;
+  let lowerEdgeCount = 0;
+
+  for (let y = y0; y < y1; y++) {
+    for (let x = x0; x < x1; x++) {
+      const v = luma[y * sampleW + x];
+      sum += v;
+      sumSq += v * v;
+      count++;
+      if (y < yMid) {
+        topSum += v;
+        topCount++;
+      } else {
+        bottomSum += v;
+        bottomCount++;
+      }
+
+      const gx = Math.abs(luma[y * sampleW + (x + 1)] - luma[y * sampleW + (x - 1)]);
+      const gy = Math.abs(luma[(y + 1) * sampleW + x] - luma[(y - 1) * sampleW + x]);
+      const mag = (gx + gy) * 0.5;
+      edgeSum += mag;
+      if (y < yMid) {
+        upperEdgeSum += mag;
+        upperEdgeCount++;
+      } else {
+        lowerEdgeSum += mag;
+        lowerEdgeCount++;
+      }
+    }
+  }
+
+  if (count === 0) return { isCloseWall: false, distanceFeet: 10, label: '' };
+  const mean = sum / count;
+  const variance = Math.max(0, sumSq / count - mean * mean);
+  const stdDev = Math.sqrt(variance);
+  const avgEdge = edgeSum / count;
+  const topMean = topSum / Math.max(1, topCount);
+  const bottomMean = bottomSum / Math.max(1, bottomCount);
+  const depthGradient = Math.abs(topMean - bottomMean);
+  const upperEdge = upperEdgeSum / Math.max(1, upperEdgeCount);
+  const lowerEdge = lowerEdgeSum / Math.max(1, lowerEdgeCount);
+
+  // Flat painted/plaster wall or closed door right in front (<= 3 feet)
+  const isFlatCloseWall =
+    mean > 24 &&
+    mean < 244 &&
+    stdDev < 13.5 &&
+    avgEdge < 8.5 &&
+    depthGradient < 15;
+
+  if (isFlatCloseWall) {
+    const estFeet = stdDev < 8 ? 2 : 3;
+    return { isCloseWall: true, distanceFeet: estFeet, label: 'Wall' };
+  }
+
+  // Dense close vertical barrier / textured wall spanning upper & lower center view (<= 3 feet)
+  const isDenseCloseBarrier = upperEdge > 34 && lowerEdge > 34 && depthGradient < 22;
+  if (isDenseCloseBarrier) {
+    return { isCloseWall: true, distanceFeet: 3, label: 'Wall or close barrier' };
+  }
+
+  return { isCloseWall: false, distanceFeet: 10, label: '' };
+}
+
+/**
  * Ultra-fast (< 50ms) On-Device Blind Safety Reflex Guard.
- * NEVER waits on network or downloads weights — runs instant Sobel/motion looming check
- * plus already-loaded COCO-SSD detector (if in RAM) so imminent hazards warn the user immediately!
+ * NEVER waits on network or downloads weights — runs instant 3-foot wall/object check,
+ * Sobel/motion looming check, plus already-loaded COCO-SSD detector (if in RAM)
+ * so any wall or object within 3 feet immediately triggers the separated buzzer + Jarvis instruction!
  */
 export async function runInstantReflexCheck(
   canvas: HTMLCanvasElement,
@@ -455,6 +561,9 @@ export async function runInstantReflexCheck(
   }
 ): Promise<{
   isImmediateDanger: boolean;
+  isWithinThreeFeet: boolean;
+  distanceFeet: number;
+  objectName: string;
   shortWarning: string;
   hazardZone: SpatialZone;
   safestDirection: SafestPathDirection;
@@ -467,14 +576,15 @@ export async function runInstantReflexCheck(
     localModel: 'local-motion-hazard',
   });
 
-  // Check if a neural detector is ALREADY warm in browser RAM (zero download wait!)
+  // 1. Check neural detector (already warm in browser RAM -> zero download wait!) for ANY object within 3 feet
   const warmDetector = loadedDetectors.lite_mobilenet_v2 ?? loadedDetectors.mobilenet_v2 ?? null;
   if (warmDetector) {
     try {
-      const preds = await warmDetector.detect(canvas, 6, 0.42);
+      const preds = await warmDetector.detect(canvas, 6, 0.38);
       const width = canvas.width || 512;
       const height = canvas.height || 288;
-      let closeCenter: { name: string; dist: number } | null = null;
+      let closestThreeFootObj: { name: string; distMeters: number; distFeet: number; zone: SpatialZone } | null = null;
+      let closeCenter: { name: string; dist: number; distFeet: number } | null = null;
       let leftBusy = false;
       let rightBusy = false;
 
@@ -482,11 +592,55 @@ export async function runInstantReflexCheck(
         const [x, , bw, bh] = p.bbox;
         const zone = bboxToZone(x + bw / 2, width);
         const dist = estimateDistanceMeters(bh, height);
+        const distFeet = Math.max(1, Math.round(dist * 3.28084));
+        const fillsFrame = bh / Math.max(1, height) >= 0.64;
+
         if (zone === 'left' && dist <= 2.4) leftBusy = true;
         if (zone === 'right' && dist <= 2.4) rightBusy = true;
-        if (zone === 'center' && dist <= 1.85 && (!closeCenter || dist < closeCenter.dist)) {
-          closeCenter = { name: p.class, dist };
+
+        // Strict <= 3 feet proximity trigger (<= 1.05m or fills >= 64% of frame height)
+        if (dist <= 1.05 || fillsFrame) {
+          const clampedFeet = Math.min(3, distFeet);
+          if (!closestThreeFootObj || dist < closestThreeFootObj.distMeters) {
+            closestThreeFootObj = { name: p.class, distMeters: dist, distFeet: clampedFeet, zone };
+          }
         }
+
+        if (zone === 'center' && dist <= 1.85 && (!closeCenter || dist < closeCenter.dist)) {
+          closeCenter = { name: p.class, dist, distFeet };
+        }
+      }
+
+      if (closestThreeFootObj) {
+        const dodge: SafestPathDirection =
+          closestThreeFootObj.zone === 'left'
+            ? 'slight_right'
+            : closestThreeFootObj.zone === 'right'
+              ? 'slight_left'
+              : !leftBusy
+                ? 'turn_left'
+                : !rightBusy
+                  ? 'turn_right'
+                  : 'stop';
+        const dodgeWords =
+          dodge === 'turn_left' || dodge === 'slight_left'
+            ? 'step left'
+            : dodge === 'turn_right' || dodge === 'slight_right'
+              ? 'step right'
+              : 'stop now';
+        const sideWords =
+          closestThreeFootObj.zone === 'center'
+            ? 'directly ahead'
+            : `on your ${closestThreeFootObj.zone}`;
+        return {
+          isImmediateDanger: true,
+          isWithinThreeFeet: true,
+          distanceFeet: closestThreeFootObj.distFeet,
+          objectName: closestThreeFootObj.name,
+          shortWarning: `Warning! ${closestThreeFootObj.name} ${closestThreeFootObj.distFeet} feet ${sideWords} — ${dodgeWords}.`,
+          hazardZone: closestThreeFootObj.zone,
+          safestDirection: dodge,
+        };
       }
 
       if (closeCenter) {
@@ -503,18 +657,43 @@ export async function runInstantReflexCheck(
               : 'stop now';
         return {
           isImmediateDanger: true,
-          shortWarning: `Watch out! ${closeCenter.name} right ahead — ${dodgeWords}!`,
+          isWithinThreeFeet: closeCenter.distFeet <= 3,
+          distanceFeet: closeCenter.distFeet,
+          objectName: closeCenter.name,
+          shortWarning: `Watch out! ${closeCenter.name} ${closeCenter.distFeet} feet ahead — ${dodgeWords}.`,
           hazardZone: 'center',
           safestDirection: dodge,
         };
       }
     } catch {
-      // Ignore reflex neural error and use CV result below
+      // Ignore reflex neural error and use wall/CV result below
     }
+  }
+
+  // 2. Check close flat or textured Wall / Door within 3 feet
+  const wallCheck = detectCloseWallWithinThreeFeet(canvas);
+  if (wallCheck.isCloseWall) {
+    const dodgeWords =
+      cv.safestPathDirection === 'turn_left' || cv.safestPathDirection === 'slight_left'
+        ? 'turn left'
+        : cv.safestPathDirection === 'turn_right' || cv.safestPathDirection === 'slight_right'
+          ? 'turn right'
+          : 'pause and turn left or right';
+    return {
+      isImmediateDanger: true,
+      isWithinThreeFeet: true,
+      distanceFeet: wallCheck.distanceFeet,
+      objectName: wallCheck.label,
+      shortWarning: `Warning! ${wallCheck.label} within ${wallCheck.distanceFeet} feet ahead — ${dodgeWords}.`,
+      hazardZone: 'center',
+      safestDirection: cv.safestPathDirection === 'straight' ? 'stop' : cv.safestPathDirection,
+    };
   }
 
   if (cv.urgencyLevel === 'danger') {
     const primary = cv.obstacles.find((o) => o.severity === 'high') ?? cv.obstacles[0];
+    const distFeet = primary ? Math.max(1, Math.round(primary.distanceMeters * 3.28084)) : 4;
+    const withinThree = distFeet <= 3;
     const dodgeWords =
       cv.safestPathDirection === 'turn_left' || cv.safestPathDirection === 'slight_left'
         ? 'step left'
@@ -523,7 +702,12 @@ export async function runInstantReflexCheck(
           : 'pause now';
     return {
       isImmediateDanger: true,
-      shortWarning: `Caution! Close obstacle ahead — ${dodgeWords}!`,
+      isWithinThreeFeet: withinThree,
+      distanceFeet: distFeet,
+      objectName: primary?.name || 'Close obstacle',
+      shortWarning: withinThree
+        ? `Warning! Obstacle within ${distFeet} feet ahead — ${dodgeWords}.`
+        : `Caution! Close obstacle ahead — ${dodgeWords}.`,
       hazardZone: primary?.zone ?? 'center',
       safestDirection: cv.safestPathDirection,
     };
@@ -531,6 +715,9 @@ export async function runInstantReflexCheck(
 
   return {
     isImmediateDanger: false,
+    isWithinThreeFeet: false,
+    distanceFeet: 10,
+    objectName: '',
     shortWarning: '',
     hazardZone: 'center',
     safestDirection: cv.safestPathDirection,

@@ -358,6 +358,11 @@ export default function App() {
   const startLiveJarvisSessionRef = useRef<
     ((overrides?: { voiceName?: JarvisVoiceName; languageName?: string; customGreeting?: string }) => void) | null
   >(null);
+  const startLiveCameraRef = useRef<
+    ((requestedFacing?: 'environment' | 'user', opts?: { silentOnFail?: boolean }) => Promise<void>) | null
+  >(null);
+  const autoOpenedCameraRef = useRef(false);
+  const pendingAutoJarvisOnGestureRef = useRef(false);
   const executeJarvisActionRef = useRef<((action: string, value?: string) => void) | null>(null);
   const routeActionsRef = useRef<{
     stepRoute: (delta: number) => void;
@@ -1198,13 +1203,18 @@ export default function App() {
   }, []);
 
   const startLiveCamera = useCallback(
-    async (requestedFacing: 'environment' | 'user' = facingMode) => {
+    async (
+      requestedFacing: 'environment' | 'user' = facingMode,
+      opts?: { silentOnFail?: boolean }
+    ) => {
       setCameraError(null);
       if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
         const msg =
           'Live camera is not available in this browser context. Using interactive street and indoor test scenes instead.';
         setCameraError(msg);
-        speakMessage(msg, { urgent: true, logType: 'system' });
+        if (!opts?.silentOnFail) {
+          speakMessage(msg, { urgent: true, logType: 'system' });
+        }
         return;
       }
 
@@ -1226,30 +1236,84 @@ export default function App() {
         setCameraMode('live');
         setFacingMode(requestedFacing);
         resetOfflineMotionBaseline();
+
+        // Stop any separate camera/browser voice immediately — AI Live Human Jarvis handles ALL speech!
+        audioEngine.stopSpeech();
+
         // Ensure 100% free on-device 80-object neural model is warm in RAM immediately
         void ensureFreeNeuralVisionWarm().then((detector) => {
           if (detector) setWebCachedModels(loadWebCachedModelStatuses());
         });
-        // Automatically start every-1-second continuous camera watch AND fire instant first scan immediately
+
+        // Automatically start every-1-second continuous camera watch + 3ft proximity guard
         setIsGuidanceActive(true);
         lastAutoSpokenKeyRef.current = '';
-        speakMessage(
-          `Live ${requestedFacing === 'environment' ? 'rear' : 'front'} camera active. Scanning now.`,
-          { urgent: true, forceLiveSpeak: true, cameraInstruction: true, logType: 'system' }
-        );
+
+        // Automatically turn ON Live Human Jarvis voice & instructions whenever Live Camera opens!
+        if (!offlineMode && !liveJarvisActiveRef.current && !geminiLiveJarvis.isActive()) {
+          handsFreeVoiceRef.current = true;
+          setHandsFreeVoice(true);
+          pendingAutoJarvisOnGestureRef.current = true;
+          window.setTimeout(() => {
+            if (handsFreeVoiceRef.current && !liveJarvisActiveRef.current && !geminiLiveJarvis.isActive()) {
+              startLiveJarvisSessionRef.current?.();
+            }
+          }, 120);
+        }
+
         window.setTimeout(() => {
           void runSpatialScanRef.current?.({ manualTrigger: false, forceSpeak: true });
-        }, 160);
+        }, 200);
       } catch {
         const msg =
           'Camera permission was declined or no camera was detected. You can continue using test scenes or upload a photo.';
         setCameraError(msg);
         setCameraMode('sample');
-        speakMessage(msg, { urgent: true, logType: 'system' });
+        if (!opts?.silentOnFail) {
+          speakMessage(msg, { urgent: true, logType: 'system' });
+        }
       }
     },
-    [facingMode, speakMessage, stopLiveCamera]
+    [facingMode, offlineMode, speakMessage, stopLiveCamera]
   );
+
+  useEffect(() => {
+    startLiveCameraRef.current = startLiveCamera;
+  }, [startLiveCamera]);
+
+  // Automatically open Live Camera (which also starts Live Human Jarvis & instructions) as soon as the app opens
+  useEffect(() => {
+    if (autoOpenedCameraRef.current) return;
+    autoOpenedCameraRef.current = true;
+    const timer = window.setTimeout(() => {
+      void startLiveCameraRef.current?.('environment', { silentOnFail: true });
+    }, 180);
+    return () => window.clearTimeout(timer);
+  }, []);
+
+  // Ensure browser AudioContext & Live Human Jarvis unlock cleanly on first tap/key if browser autoplay paused audio on open
+  useEffect(() => {
+    const handleFirstGesture = () => {
+      audioEngine.unlockAudioContexts();
+      geminiLiveJarvis.ensureAudioUnlocked();
+      if (
+        pendingAutoJarvisOnGestureRef.current &&
+        !offlineMode &&
+        !liveJarvisActiveRef.current &&
+        !geminiLiveJarvis.isActive()
+      ) {
+        handsFreeVoiceRef.current = true;
+        setHandsFreeVoice(true);
+        startLiveJarvisSessionRef.current?.();
+      }
+    };
+    window.addEventListener('pointerdown', handleFirstGesture, { passive: true });
+    window.addEventListener('keydown', handleFirstGesture, { passive: true });
+    return () => {
+      window.removeEventListener('pointerdown', handleFirstGesture);
+      window.removeEventListener('keydown', handleFirstGesture);
+    };
+  }, [offlineMode]);
 
   // Capture current visible camera/image frame onto offscreen canvas
   // fastMode=true uses compact 416px JPEG (0.58 quality, ~14KB) for sub-second every-1-second identification!
@@ -1597,14 +1661,13 @@ export default function App() {
       ) => {
         const primaryHazard =
           result.obstacles.find((o) => o.severity === 'high') || result.obstacles[0];
+        const threeFootObstacle = result.obstacles.find((o) => o.distanceMeters <= 1.05);
 
-        if (primaryHazard) {
-          audioEngine.playObstacleEarcon(
-            primaryHazard.zone,
-            primaryHazard.severity,
-            audioSettings
-          );
-        } else if (opts.immediateForce && !opts.isCloudUpgrade) {
+        // Trigger the separated proximity buzzer ONLY when a wall or object is within 3 feet (<= 1.05m)
+        if (threeFootObstacle) {
+          const distFeet = Math.max(1, Math.min(3, Math.round(threeFootObstacle.distanceMeters * 3.28084)));
+          audioEngine.playProximityBuzzer(threeFootObstacle.zone, distFeet, audioSettings);
+        } else if (opts.immediateForce && !opts.isCloudUpgrade && !primaryHazard) {
           audioEngine.playClearPathChime(audioSettings.spatialEarcons);
         }
 
@@ -2414,9 +2477,21 @@ export default function App() {
       })
         .then((reflex) => {
           const now = Date.now();
-          if (reflex.isImmediateDanger && now - lastReflexAlertAtRef.current >= 1800) {
+          if (reflex.isWithinThreeFeet) {
+            // Separated 3-foot wall/object proximity buzzer plays immediately on its own AudioContext (never disturbs Jarvis voice!)
+            audioEngine.playProximityBuzzer(reflex.hazardZone, reflex.distanceFeet, audioSettings);
+            if (now - lastReflexAlertAtRef.current >= 2000) {
+              lastReflexAlertAtRef.current = now;
+              speakMessage(reflex.shortWarning, {
+                urgent: true,
+                forceLiveSpeak: true,
+                cameraInstruction: true,
+                logType: 'alert',
+                urgency: 'danger',
+              });
+            }
+          } else if (reflex.isImmediateDanger && now - lastReflexAlertAtRef.current >= 2200) {
             lastReflexAlertAtRef.current = now;
-            audioEngine.playObstacleEarcon(reflex.hazardZone, 'high', audioSettings);
             speakMessage(reflex.shortWarning, {
               urgent: true,
               forceLiveSpeak: true,
@@ -4024,6 +4099,7 @@ export default function App() {
           handleChangeJarvisVoice(value || 'next');
           break;
         case 'stop_jarvis':
+          pendingAutoJarvisOnGestureRef.current = false;
           geminiLiveJarvis.stop();
           liveJarvisActiveRef.current = false;
           handsFreeVoiceRef.current = false;
@@ -4100,6 +4176,8 @@ export default function App() {
           onStatusChange: (status) => {
             setLiveJarvisStatus(status);
             if (status === 'listening' || status === 'connected') {
+              pendingAutoJarvisOnGestureRef.current = false;
+              audioEngine.stopSpeech();
               liveJarvisActiveRef.current = true;
               isListeningRef.current = true;
               isAssistantSpeakingRef.current = false;
@@ -4242,6 +4320,11 @@ export default function App() {
           if (!ok && handsFreeVoiceRef.current) {
             liveJarvisActiveRef.current = false;
             setLiveJarvisStatus('idle');
+            if (pendingAutoJarvisOnGestureRef.current) {
+              // Browser waited for first tap before unlocking mic/audio; gesture listener will launch Live Jarvis immediately
+              setLastAiActionLabel('Tap anywhere to activate Live Jarvis');
+              return;
+            }
             setLastAiActionLabel('Hands-Free Voice On');
             speakMessage(
               'Hands-Free AI Voice is on. Speak naturally anytime—I can watch your camera and answer anything.',
@@ -4277,6 +4360,7 @@ export default function App() {
   // Toggle Real-Time Human Jarvis Voice (Gemini Live `gemini-3.8-live` online, Offline Jarvis Brain offline)
   const handleToggleHandsFreeVoice = useCallback(() => {
     if (handsFreeVoiceRef.current || liveJarvisActiveRef.current) {
+      pendingAutoJarvisOnGestureRef.current = false;
       handsFreeVoiceRef.current = false;
       liveJarvisActiveRef.current = false;
       geminiLiveJarvis.stop();

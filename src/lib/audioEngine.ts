@@ -2,6 +2,9 @@ import type { AudioSettings, SeverityLevel, SpatialZone } from '../types/navigat
 
 class ClearWayAudioEngine {
   private audioCtx: AudioContext | null = null;
+  private buzzerCtx: AudioContext | null = null;
+  private buzzerActiveUntilMs = 0;
+  private lastBuzzerPlayedAtMs = 0;
   private activeHtmlAudio: HTMLAudioElement | null = null;
   private activeTtsAbort: AbortController | null = null;
   private speechSeq = 0;
@@ -20,6 +23,37 @@ class ClearWayAudioEngine {
       void this.audioCtx.resume();
     }
     return this.audioCtx;
+  }
+
+  /**
+   * Dedicated isolated AudioContext solely for the proximity buzzer / spatial earcons
+   * so buzzer tones NEVER collide with, interrupt, or duck Live Human Jarvis voice playback.
+   */
+  private getBuzzerContext(): AudioContext | null {
+    if (typeof window === 'undefined') return null;
+    if (!this.buzzerCtx) {
+      const Ctx = window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+      if (Ctx) {
+        this.buzzerCtx = new Ctx();
+      }
+    }
+    if (this.buzzerCtx && this.buzzerCtx.state === 'suspended') {
+      void this.buzzerCtx.resume();
+    }
+    return this.buzzerCtx;
+  }
+
+  /**
+   * Returns true while the proximity buzzer is sounding (plus a short 220ms room echo tail)
+   * so Live Jarvis's mic barge-in detector ignores the buzzer and never cuts off Jarvis's voice.
+   */
+  public isBuzzerActive(): boolean {
+    return Date.now() < this.buzzerActiveUntilMs;
+  }
+
+  public unlockAudioContexts() {
+    this.getContext();
+    this.getBuzzerContext();
   }
 
   public setMuted(muted: boolean) {
@@ -57,8 +91,71 @@ class ClearWayAudioEngine {
   }
 
   /**
+   * Dedicated 3-foot wall / close-object proximity buzzer on an isolated AudioContext
+   * using a crisp high-clarity frequency band (1850Hz–2250Hz, highpass > 1400Hz) so it stays
+   * cleanly separated from human Jarvis voice formants and NEVER cancels or disturbs speech.
+   */
+  public playProximityBuzzer(
+    zone: SpatialZone,
+    distanceFeet: number,
+    settings: Pick<AudioSettings, 'spatialEarcons' | 'hapticFeedback'>
+  ) {
+    if (this.isMuted) return;
+    const nowMs = Date.now();
+    if (nowMs - this.lastBuzzerPlayedAtMs < 650) return;
+    this.lastBuzzerPlayedAtMs = nowMs;
+
+    const veryClose = distanceFeet <= 2;
+    this.triggerHaptic(veryClose ? [110, 40, 110, 40, 130] : [90, 45, 90], settings.hapticFeedback);
+
+    if (!settings.spatialEarcons) return;
+    const ctx = this.getBuzzerContext();
+    if (!ctx) return;
+
+    const now = ctx.currentTime;
+    const panValue = zone === 'left' ? -0.88 : zone === 'right' ? 0.88 : 0;
+    const pulses = veryClose ? 3 : 2;
+    const spacing = veryClose ? 0.105 : 0.125;
+    const baseFreq = veryClose ? 2150 : 1850;
+    const totalDurationMs = Math.round((pulses * spacing + 0.14) * 1000) + 220;
+    this.buzzerActiveUntilMs = Math.max(this.buzzerActiveUntilMs, nowMs + totalDurationMs);
+
+    const highpass = ctx.createBiquadFilter();
+    highpass.type = 'highpass';
+    highpass.frequency.setValueAtTime(1400, now);
+
+    if (typeof ctx.createStereoPanner === 'function') {
+      const panner = ctx.createStereoPanner();
+      panner.pan.setValueAtTime(panValue, now);
+      highpass.connect(panner);
+      panner.connect(ctx.destination);
+    } else {
+      highpass.connect(ctx.destination);
+    }
+
+    for (let i = 0; i < pulses; i++) {
+      const start = now + i * spacing;
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(baseFreq, start);
+      osc.frequency.exponentialRampToValueAtTime(baseFreq * 1.12, start + 0.065);
+
+      gain.gain.setValueAtTime(0.0001, start);
+      gain.gain.exponentialRampToValueAtTime(0.15, start + 0.012);
+      gain.gain.exponentialRampToValueAtTime(0.0001, start + 0.08);
+
+      osc.connect(gain);
+      gain.connect(highpass);
+      osc.start(start);
+      osc.stop(start + 0.09);
+    }
+  }
+
+  /**
    * Plays a directional stereo spatial earcon panned left (-0.85), center (0), or right (+0.85)
-   * so blind users immediately perceive obstacle direction before speech finishes.
+   * on the isolated buzzer AudioContext so voice playback is never disturbed.
    */
   public playObstacleEarcon(
     zone: SpatialZone,
@@ -74,29 +171,31 @@ class ClearWayAudioEngine {
     }
 
     if (!settings.spatialEarcons) return;
-    const ctx = this.getContext();
+    const ctx = this.getBuzzerContext();
     if (!ctx) return;
 
     const now = ctx.currentTime;
     const panValue = zone === 'left' ? -0.85 : zone === 'right' ? 0.85 : 0;
 
     const pulses = severity === 'high' ? 3 : severity === 'medium' ? 2 : 1;
-    const baseFreq = severity === 'high' ? 880 : severity === 'medium' ? 620 : 440;
+    const baseFreq = severity === 'high' ? 1760 : severity === 'medium' ? 1480 : 1240;
     const spacing = severity === 'high' ? 0.11 : 0.14;
+    const totalDurationMs = Math.round((pulses * spacing + 0.12) * 1000) + 200;
+    this.buzzerActiveUntilMs = Math.max(this.buzzerActiveUntilMs, Date.now() + totalDurationMs);
 
     for (let i = 0; i < pulses; i++) {
       const start = now + i * spacing;
       const osc = ctx.createOscillator();
       const gain = ctx.createGain();
 
-      osc.type = severity === 'high' ? 'triangle' : 'sine';
+      osc.type = 'sine';
       osc.frequency.setValueAtTime(baseFreq, start);
       if (severity === 'high') {
-        osc.frequency.exponentialRampToValueAtTime(baseFreq * 1.18, start + 0.07);
+        osc.frequency.exponentialRampToValueAtTime(baseFreq * 1.12, start + 0.07);
       }
 
       gain.gain.setValueAtTime(0.0001, start);
-      gain.gain.exponentialRampToValueAtTime(severity === 'high' ? 0.22 : 0.14, start + 0.015);
+      gain.gain.exponentialRampToValueAtTime(severity === 'high' ? 0.14 : 0.1, start + 0.015);
       gain.gain.exponentialRampToValueAtTime(0.0001, start + 0.085);
 
       if (typeof ctx.createStereoPanner === 'function') {

@@ -1,3 +1,5 @@
+import { audioEngine } from './audioEngine';
+
 export type LiveJarvisStatus =
   | 'idle'
   | 'connecting'
@@ -122,6 +124,15 @@ export class GeminiLiveJarvisClient {
 
   public isReadyConnected(): boolean {
     return this.isReady && this.ws?.readyState === WebSocket.OPEN;
+  }
+
+  public ensureAudioUnlocked() {
+    if (this.inputCtx && this.inputCtx.state === 'suspended') {
+      void this.inputCtx.resume().catch(() => {});
+    }
+    if (this.outputCtx && this.outputCtx.state === 'suspended') {
+      void this.outputCtx.resume().catch(() => {});
+    }
   }
 
   private setStatus(next: LiveJarvisStatus, detail?: string) {
@@ -428,7 +439,10 @@ export class GeminiLiveJarvisClient {
 
         // Instant 0ms local barge-in detector over hardware echo-cancelled mic:
         // If user starts speaking while Jarvis is talking, cut Jarvis playback immediately & listen carefully!
-        if (this.status === 'speaking' || this.activeSources.size > 0) {
+        // IMPORTANT: Ignore mic energy while the separated proximity buzzer is sounding so the buzzer NEVER disturbs Jarvis voice!
+        if (audioEngine.isBuzzerActive()) {
+          this.speechStreakFrames = 0;
+        } else if (this.status === 'speaking' || this.activeSources.size > 0) {
           let sumSq = 0;
           for (let i = 0; i < inputData.length; i++) {
             sumSq += inputData[i] * inputData[i];
