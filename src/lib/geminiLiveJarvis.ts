@@ -117,11 +117,16 @@ export class GeminiLiveJarvisClient {
   private suppressStaleTurnAudio = false;
   private suppressReleaseTimer: number | null = null;
   private pendingContextMessage: { text: string; shouldSpeak: boolean } | null = null;
+  private queuedAfterSpeech: { text: string; shouldSpeak: boolean } | null = null;
   private droppedAudioWhileSuspended = false;
   private options: LiveJarvisStartOptions | null = null;
 
   public isActive(): boolean {
     return this.status === 'connecting' || this.status === 'connected' || this.status === 'listening' || this.status === 'speaking';
+  }
+
+  public isSpeaking(): boolean {
+    return this.status === 'speaking' || this.activeSources.size > 0;
   }
 
   public isReadyConnected(): boolean {
@@ -139,8 +144,9 @@ export class GeminiLiveJarvisClient {
           if (this.droppedAudioWhileSuspended && this.isReadyConnected()) {
             this.droppedAudioWhileSuspended = false;
             this.sendContextUpdate(
-              'Audio is now unlocked. Briefly greet the user in 1 short sentence and describe what you see ahead in the live camera right now.',
-              true
+              'Speak warmly in the active language and say: "Welcome sir, I am ready."',
+              true,
+              { interruptIfSpeaking: true }
             );
           }
         })
@@ -232,19 +238,33 @@ export class GeminiLiveJarvisClient {
       this.activeSources.delete(src);
       if (this.activeSources.size === 0 && this.isReady) {
         this.setStatus('listening');
+        if (this.queuedAfterSpeech) {
+          const nextMsg = this.queuedAfterSpeech;
+          this.queuedAfterSpeech = null;
+          this.sendContextUpdate(nextMsg.text, nextMsg.shouldSpeak);
+        }
       }
     };
 
     src.start(scheduledAt);
   }
 
-  public sendContextUpdate(text: string, shouldSpeak = true) {
+  public sendContextUpdate(
+    text: string,
+    shouldSpeak = true,
+    opts?: { interruptIfSpeaking?: boolean }
+  ) {
     const clean = text.trim();
     if (!clean) return;
     if (!this.isReadyConnected()) {
       if (this.status === 'connecting') {
         this.pendingContextMessage = { text: clean, shouldSpeak };
       }
+      return;
+    }
+    // Never cut off Jarvis mid-sentence unless explicitly requested; queue latest alert right after Jarvis finishes!
+    if (shouldSpeak && this.isSpeaking() && !opts?.interruptIfSpeaking) {
+      this.queuedAfterSpeech = { text: clean, shouldSpeak: true };
       return;
     }
     try {
@@ -519,17 +539,17 @@ export class GeminiLiveJarvisClient {
       sendCurrentVideoFrame();
       this.videoTimer = window.setInterval(sendCurrentVideoFrame, 1000);
 
-      // Greet immediately (or flush any queued action/instruction received while connecting)
+      // ALWAYS greet the user first with "Welcome sir, I am ready." (never overwritten by early camera scans!)
       if (this.pendingContextMessage) {
-        const queued = this.pendingContextMessage;
+        this.queuedAfterSpeech = this.pendingContextMessage;
         this.pendingContextMessage = null;
-        this.sendContextUpdate(queued.text, queued.shouldSpeak);
-      } else {
-        this.sendContextUpdate(
-          options.customGreeting ||
-            'Say a very brief 1-sentence warm human Jarvis greeting confirming live camera is open and you are watching the path and ready to guide or answer anything right now.'
-        );
       }
+      this.sendContextUpdate(
+        options.customGreeting ||
+          'Say warmly and clearly in the current language: "Welcome sir, I am ready."',
+        true,
+        { interruptIfSpeaking: true }
+      );
 
       return true;
     } catch (err) {
@@ -546,6 +566,7 @@ export class GeminiLiveJarvisClient {
     this.suppressStaleTurnAudio = false;
     this.droppedAudioWhileSuspended = false;
     this.pendingContextMessage = null;
+    this.queuedAfterSpeech = null;
     this.speechStreakFrames = 0;
     this.clearSuppressTimer();
     if (this.videoTimer !== null) {

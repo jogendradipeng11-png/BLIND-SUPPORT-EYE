@@ -622,22 +622,22 @@ export async function runInstantReflexCheck(
                 : !rightBusy
                   ? 'turn_right'
                   : 'stop';
-        const dodgeWords =
+        const bestWay =
           dodge === 'turn_left' || dodge === 'slight_left'
-            ? 'step left'
+            ? 'The left side way is open, please step left to go through safely.'
             : dodge === 'turn_right' || dodge === 'slight_right'
-              ? 'step right'
-              : 'stop now';
+              ? 'The right side way is open, please step right to go through safely.'
+              : 'Both sides are tight, please pause and turn slowly to find an open way.';
         const sideWords =
           closestThreeFootObj.zone === 'center'
-            ? 'directly ahead'
-            : `on your ${closestThreeFootObj.zone}`;
+            ? 'in front of you'
+            : `close on your ${closestThreeFootObj.zone} side`;
         return {
           isImmediateDanger: true,
           isWithinThreeFeet: true,
           distanceFeet: closestThreeFootObj.distFeet,
           objectName: closestThreeFootObj.name,
-          shortWarning: `Warning! ${closestThreeFootObj.name} ${closestThreeFootObj.distFeet} feet ${sideWords} — ${dodgeWords}.`,
+          shortWarning: `Sir, stop, there is a ${closestThreeFootObj.name} ${sideWords}. ${bestWay}`,
           hazardZone: closestThreeFootObj.zone,
           safestDirection: dodge,
         };
@@ -649,18 +649,18 @@ export async function runInstantReflexCheck(
           : !rightBusy
             ? 'turn_right'
             : 'stop';
-        const dodgeWords =
+        const bestWay =
           dodge === 'turn_left'
-            ? 'step left'
+            ? 'The left side is open, please step left to go through safely.'
             : dodge === 'turn_right'
-              ? 'step right'
-              : 'stop now';
+              ? 'The right side is open, please step right to go through safely.'
+              : 'Both sides have objects, please pause and turn slowly for an open way.';
         return {
           isImmediateDanger: true,
           isWithinThreeFeet: closeCenter.distFeet <= 3,
           distanceFeet: closeCenter.distFeet,
           objectName: closeCenter.name,
-          shortWarning: `Watch out! ${closeCenter.name} ${closeCenter.distFeet} feet ahead — ${dodgeWords}.`,
+          shortWarning: `Sir, stop, there is a ${closeCenter.name} in front of you. ${bestWay}`,
           hazardZone: 'center',
           safestDirection: dodge,
         };
@@ -673,18 +673,18 @@ export async function runInstantReflexCheck(
   // 2. Check close flat or textured Wall / Door within 3 feet
   const wallCheck = detectCloseWallWithinThreeFeet(canvas);
   if (wallCheck.isCloseWall) {
-    const dodgeWords =
+    const bestWay =
       cv.safestPathDirection === 'turn_left' || cv.safestPathDirection === 'slight_left'
-        ? 'turn left'
+        ? 'The left side way looks open, please turn left to go through.'
         : cv.safestPathDirection === 'turn_right' || cv.safestPathDirection === 'slight_right'
-          ? 'turn right'
-          : 'pause and turn left or right';
+          ? 'The right side way looks open, please turn right to go through.'
+          : 'Please pause and turn left or right to find the open side way.';
     return {
       isImmediateDanger: true,
       isWithinThreeFeet: true,
       distanceFeet: wallCheck.distanceFeet,
       objectName: wallCheck.label,
-      shortWarning: `Warning! ${wallCheck.label} within ${wallCheck.distanceFeet} feet ahead — ${dodgeWords}.`,
+      shortWarning: `Sir, stop, there is a ${wallCheck.label.toLowerCase()} in front of you. ${bestWay}`,
       hazardZone: 'center',
       safestDirection: cv.safestPathDirection === 'straight' ? 'stop' : cv.safestPathDirection,
     };
@@ -694,20 +694,18 @@ export async function runInstantReflexCheck(
     const primary = cv.obstacles.find((o) => o.severity === 'high') ?? cv.obstacles[0];
     const distFeet = primary ? Math.max(1, Math.round(primary.distanceMeters * 3.28084)) : 4;
     const withinThree = distFeet <= 3;
-    const dodgeWords =
+    const bestWay =
       cv.safestPathDirection === 'turn_left' || cv.safestPathDirection === 'slight_left'
-        ? 'step left'
+        ? 'The left side way is clearer, please step left to go through.'
         : cv.safestPathDirection === 'turn_right' || cv.safestPathDirection === 'slight_right'
-          ? 'step right'
-          : 'pause now';
+          ? 'The right side way is clearer, please step right to go through.'
+          : 'Please pause and check left or right for an open way.';
     return {
       isImmediateDanger: true,
       isWithinThreeFeet: withinThree,
       distanceFeet: distFeet,
       objectName: primary?.name || 'Close obstacle',
-      shortWarning: withinThree
-        ? `Warning! Obstacle within ${distFeet} feet ahead — ${dodgeWords}.`
-        : `Caution! Close obstacle ahead — ${dodgeWords}.`,
+      shortWarning: `Sir, stop, there is an obstacle in front of you. ${bestWay}`,
       hazardZone: primary?.zone ?? 'center',
       safestDirection: cv.safestPathDirection,
     };
@@ -849,43 +847,42 @@ export async function analyzeFrameInstantFree(
 
     if (hasCenterDanger) {
       urgencyLevel = 'danger';
-      const centerName = centerObjs[0]?.name || 'Obstacle';
-      const centerDist = centerObjs[0]?.distanceText || 'close ahead';
+      const centerName = (centerObjs[0]?.name || 'obstacle').toLowerCase();
       if (!hasLeftBlock) {
         safestPathDirection = 'turn_left';
-        urgentAlert = `${centerName} straight ahead ${centerDist} — step left now.`;
-        suggestedRoute = `Left lane is open. Step 2 paces left around the ${centerName.toLowerCase()}, then walk forward.`;
+        urgentAlert = `Sir, stop, there is a ${centerName} in front of you.`;
+        suggestedRoute = `The left side way is open — please step left around the ${centerName} to go through safely.`;
       } else if (!hasRightBlock) {
         safestPathDirection = 'turn_right';
-        urgentAlert = `${centerName} straight ahead ${centerDist} — step right now.`;
-        suggestedRoute = `Right lane is open. Step 2 paces right around the ${centerName.toLowerCase()}, then walk forward.`;
+        urgentAlert = `Sir, stop, there is a ${centerName} in front of you.`;
+        suggestedRoute = `The right side way is open — please step right around the ${centerName} to go through safely.`;
       } else {
         safestPathDirection = 'stop';
-        urgentAlert = `${centerName} directly ahead with objects on both sides — pause now.`;
-        suggestedRoute = `Stop briefly; ${leftObjs[0]?.name} on left and ${rightObjs[0]?.name} on right. Sweep slowly for an opening.`;
+        urgentAlert = `Sir, stop, there is a ${centerName} in front of you with objects on both sides.`;
+        suggestedRoute = `Please pause briefly; ${leftObjs[0]?.name} on your left and ${rightObjs[0]?.name} on your right — turn slowly to find the best open way.`;
       }
     } else if (centerObjs.length > 0) {
       urgencyLevel = 'caution';
-      const centerName = centerObjs[0].name;
+      const centerName = centerObjs[0].name.toLowerCase();
       safestPathDirection = !hasRightBlock ? 'slight_right' : !hasLeftBlock ? 'slight_left' : 'slight_right';
-      const dirWord = safestPathDirection === 'slight_right' ? 'slightly right' : 'slightly left';
-      urgentAlert = `${centerName} ahead — bear ${dirWord}.`;
-      suggestedRoute = `Angle ${dirWord} around the ${centerName.toLowerCase()} and continue walking forward.`;
+      const sideWord = safestPathDirection === 'slight_right' ? 'right' : 'left';
+      urgentAlert = `Sir, there is a ${centerName} ahead of you.`;
+      suggestedRoute = `The ${sideWord} side way is open — please move slightly ${sideWord} to pass around the ${centerName} smoothly.`;
     } else {
       urgencyLevel = obstacles.length > 0 ? 'caution' : 'clear';
       safestPathDirection = 'straight';
       const sideParts = [
-        leftObjs[0] ? `${leftObjs[0].name} on left` : '',
-        rightObjs[0] ? `${rightObjs[0].name} on right` : '',
+        leftObjs[0] ? `${leftObjs[0].name} on your left` : '',
+        rightObjs[0] ? `${rightObjs[0].name} on your right` : '',
       ].filter(Boolean);
       urgentAlert =
         sideParts.length > 0
-          ? `${sideParts.join(', ')} — center path clear, walk straight.`
-          : 'Center path clear — walk straight ahead.';
+          ? `Sir, the center way ahead is clear (${sideParts.join(', ')}).`
+          : 'Sir, the path straight ahead is clear.';
       suggestedRoute =
         sideParts.length > 0
-          ? `Walk straight down the open center lane past ${sideParts.join(' and ')}.`
-          : 'Center walking lane is open. Continue straight ahead steadily.';
+          ? `You can walk straight through the open center lane past ${sideParts.join(' and ')}.`
+          : 'You can walk straight forward safely.';
     }
 
     const topNames = visibleObjects.slice(0, 4).map((o) => o.name);

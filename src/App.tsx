@@ -472,9 +472,12 @@ export default function App() {
         if (liveJarvisActiveRef.current || geminiLiveJarvis.isActive()) {
           if (urgent || options?.forceLiveSpeak) {
             const spokenLang = options?.overrideLanguageName ?? activeLanguage.name;
+            // Never interrupt Jarvis mid-sentence on routine camera updates; queue smoothly right after current sentence!
+            const allowInterrupt = Boolean(!options?.cameraInstruction && urgent);
             geminiLiveJarvis.sendContextUpdate(
               `Speak strictly in ${spokenLang}. Tell the user this instruction clearly right now in 1 short sentence: ${text}`,
-              true
+              true,
+              { interruptIfSpeaking: allowInterrupt }
             );
           }
         }
@@ -896,7 +899,7 @@ export default function App() {
       } else if (returnStartedAwayFromStartRef.current && distToStart <= 7) {
         returnStartedAwayFromStartRef.current = false;
         setActiveReturnRouteId(null);
-        audioEngine.playClearPathChime(audioSettings.spatialEarcons);
+        audioEngine.triggerHaptic([60, 40, 80], audioSettings.hapticFeedback);
         speakMessage(
           `You have safely arrived back at the start of ${route.name}.`,
           { urgent: true, forceLiveSpeak: true, logType: 'route' }
@@ -914,10 +917,11 @@ export default function App() {
         warnedReturnKeysRef.current.add(urgentKey);
         warnedReturnKeysRef.current.add(nearKey);
         const warning = buildReturnObstacleWarning(pin, dist);
-        audioEngine.playObstacleEarcon(warning.returnSide, 'high', audioSettings);
-        speakMessage(warning.spokenMessage, {
+        audioEngine.triggerHaptic([110, 45, 110], audioSettings.hapticFeedback);
+        speakMessage(`Stop! ${warning.spokenMessage}`, {
           urgent: true,
           forceLiveSpeak: true,
+          cameraInstruction: true,
           logType: 'alert',
           urgency: 'danger',
         });
@@ -925,10 +929,11 @@ export default function App() {
       } else if (dist <= 12 && !warnedReturnKeysRef.current.has(nearKey)) {
         warnedReturnKeysRef.current.add(nearKey);
         const warning = buildReturnObstacleWarning(pin, dist);
-        audioEngine.playObstacleEarcon(warning.returnSide, 'medium', audioSettings);
+        audioEngine.triggerHaptic([70, 40, 70], audioSettings.hapticFeedback);
         speakMessage(warning.spokenMessage, {
           urgent: true,
           forceLiveSpeak: true,
+          cameraInstruction: true,
           logType: 'alert',
           urgency: 'caution',
         });
@@ -1055,7 +1060,7 @@ export default function App() {
       recordedAt: Date.now(),
     };
     setRecordingObstacles((prev) => [...prev, pin]);
-    audioEngine.playObstacleEarcon(pin.zone, 'medium', audioSettings);
+    audioEngine.triggerHaptic([60, 40, 60], audioSettings.hapticFeedback);
     speakMessage(
       `Pinned ${pin.name} on your ${pin.zone} onto your recorded route map.`,
       { urgent: true, forceLiveSpeak: true, logType: 'alert' }
@@ -1266,8 +1271,8 @@ export default function App() {
         }
 
         window.setTimeout(() => {
-          void runSpatialScanRef.current?.({ manualTrigger: false, forceSpeak: true });
-        }, 250);
+          void runSpatialScanRef.current?.({ manualTrigger: false, forceSpeak: false });
+        }, 1500);
       } catch {
         const msg =
           'Camera permission was declined or no camera was detected. Tap Live Camera to retry, or use test scenes.';
@@ -1684,19 +1689,26 @@ export default function App() {
           result.obstacles.find((o) => o.severity === 'high') || result.obstacles[0];
         const threeFootObstacle = result.obstacles.find((o) => o.distanceMeters <= 1.05);
 
-        // Trigger the separated proximity buzzer ONLY when a wall or object is within 3 feet (<= 1.05m)
+        // Silent haptic only for 3-foot obstacles — NO camera warning sound so Jarvis speaking NEVER stops!
         if (threeFootObstacle) {
-          const distFeet = Math.max(1, Math.min(3, Math.round(threeFootObstacle.distanceMeters * 3.28084)));
-          audioEngine.playProximityBuzzer(threeFootObstacle.zone, distFeet, audioSettings);
-        } else if (opts.immediateForce && !opts.isCloudUpgrade && !primaryHazard) {
-          audioEngine.playClearPathChime(audioSettings.spatialEarcons);
+          audioEngine.triggerHaptic([110, 45, 110], audioSettings.hapticFeedback);
         }
 
         const isHazard = result.urgencyLevel !== 'clear';
+        const detailedObjects = result.visibleObjects
+          .slice(0, 3)
+          .map((o) => `${o.name} on ${o.zone === 'center' ? 'center ahead' : o.zone}`)
+          .filter(Boolean);
         const objectNames = result.visibleObjects
           .slice(0, 3)
           .map((o) => o.name)
           .filter(Boolean);
+        const objectsFrontLine =
+          detailedObjects.length > 0 ? `In front of camera: ${detailedObjects.join(', ')}. ` : '';
+        const stopLead =
+          threeFootObstacle && !result.urgentAlert.toLowerCase().includes('sir, stop')
+            ? `Sir, stop, there is a ${threeFootObstacle.name.toLowerCase()} within ${Math.max(1, Math.min(3, Math.round(threeFootObstacle.distanceMeters * 3.28084)))} feet in front of you. `
+            : '';
         const routeLine =
           result.safestPathInstruction &&
           result.safestPathInstruction.toLowerCase() !== result.urgentAlert.toLowerCase()
@@ -1704,30 +1716,24 @@ export default function App() {
             : '';
 
         const topObjName = primaryHazard?.name || objectNames[0] || 'clear';
-        const sceneKey = `${result.urgencyLevel}:${result.safestPathDirection}:${topObjName.toLowerCase()}`;
+        const sceneKey = `${result.urgencyLevel}:${result.safestPathDirection}:${topObjName.toLowerCase()}:${objectNames.join(',').toLowerCase()}`;
         const now = Date.now();
         const sceneChanged = sceneKey !== lastAutoSpokenKeyRef.current;
         const elapsed = now - lastAutoSpokenAtRef.current;
-        const currentlySpeaking = audioEngine.isSpeaking();
+        const currentlySpeaking = geminiLiveJarvis.isSpeaking() || audioEngine.isSpeaking();
 
-        // If this is a background cloud upgrade, ONLY speak if it genuinely improves on what Stage 1 just said!
+        // If this is a background cloud upgrade, ONLY speak if Jarvis isn't already mid-sentence and it adds new objects/danger!
         if (opts.isCloudUpgrade) {
           const cloudAddsNewInfo =
             !opts.localHadObjects ||
-            (sceneChanged && (isHazard || result.safestPathDirection !== 'straight'));
+            (sceneChanged && (isHazard || objectNames.length > 0 || result.safestPathDirection !== 'straight'));
           if (!cloudAddsNewInfo) return;
-          // Don't cut off mid-sentence unless cloud found a higher danger or manual scan had no local objects
-          if (currentlySpeaking && result.urgencyLevel !== 'danger' && opts.localHadObjects) return;
+          if (currentlySpeaking && !threeFootObstacle) return;
 
           lastAutoSpokenKeyRef.current = sceneKey;
           lastAutoSpokenAtRef.current = now;
-          const objLead =
-            objectNames.length > 0 &&
-            !result.urgentAlert.toLowerCase().includes(objectNames[0].toLowerCase().split(' ')[0])
-              ? `${objectNames.slice(0, 2).join(', ')}. `
-              : '';
-          speakMessage(`${objLead}${result.urgentAlert}${routeLine}`.trim(), {
-            urgent: result.urgencyLevel === 'danger' || !opts.localHadObjects,
+          speakMessage(`${stopLead}${objectsFrontLine}${result.urgentAlert}${routeLine}`.trim(), {
+            urgent: Boolean(threeFootObstacle) || result.urgencyLevel === 'danger' || !opts.localHadObjects,
             forceLiveSpeak: true,
             cameraInstruction: true,
             logType: 'alert',
@@ -1737,12 +1743,7 @@ export default function App() {
         }
 
         if (opts.immediateForce) {
-          const objLead =
-            objectNames.length > 0 &&
-            !result.urgentAlert.toLowerCase().includes(objectNames[0].toLowerCase().split(' ')[0])
-              ? `${objectNames.slice(0, 3).join(', ')}. `
-              : '';
-          const spoken = `${objLead}${result.urgentAlert}${routeLine}`.trim();
+          const spoken = `${stopLead}${objectsFrontLine}${result.urgentAlert}${routeLine}`.trim();
           lastAutoSpokenKeyRef.current = sceneKey;
           lastAutoSpokenAtRef.current = now;
           speakMessage(spoken, {
@@ -1755,24 +1756,23 @@ export default function App() {
           return;
         }
 
-        // Continuous Live Camera instant reply: speak via AI Live Jarvis the moment a new object or direction is seen!
+        // Continuous Live Camera awareness via Jarvis ONLY: never interrupt Jarvis mid-sentence; report objects in front & stop alerts cleanly!
         const shouldSpeakNow =
-          result.urgencyLevel === 'danger'
-            ? sceneChanged || elapsed >= 1300
-            : sceneChanged
-              ? !currentlySpeaking || isHazard
-              : elapsed >= (isHazard ? 2200 : 3500) && !currentlySpeaking;
+          Boolean(threeFootObstacle)
+            ? !currentlySpeaking && (sceneChanged || elapsed >= 2800)
+            : result.urgencyLevel === 'danger'
+              ? !currentlySpeaking && (sceneChanged || elapsed >= 3000)
+              : sceneChanged
+                ? !currentlySpeaking && elapsed >= 1800
+                : !currentlySpeaking && elapsed >= (objectNames.length > 0 ? 4500 : 6000);
 
         if (shouldSpeakNow) {
           lastAutoSpokenKeyRef.current = sceneKey;
           lastAutoSpokenAtRef.current = now;
-          if (!primaryHazard && sceneChanged) {
-            audioEngine.playClearPathChime(audioSettings.spatialEarcons);
-          }
-          const fastSpoken = `${result.urgentAlert}${routeLine}`.trim();
+          const fastSpoken = `${stopLead}${objectsFrontLine}${result.urgentAlert}${routeLine}`.trim();
           speakMessage(fastSpoken, {
-            urgent: result.urgencyLevel === 'danger' || sceneChanged,
-            forceLiveSpeak: sceneChanged || isHazard,
+            urgent: Boolean(threeFootObstacle) || result.urgencyLevel === 'danger' || sceneChanged,
+            forceLiveSpeak: true,
             cameraInstruction: true,
             logType: 'alert',
             urgency: result.urgencyLevel,
@@ -2499,11 +2499,15 @@ export default function App() {
         .then((reflex) => {
           const now = Date.now();
           if (reflex.isWithinThreeFeet) {
-            // Separated 3-foot wall/object proximity buzzer plays immediately on its own AudioContext (never disturbs Jarvis voice!)
-            audioEngine.playProximityBuzzer(reflex.hazardZone, reflex.distanceFeet, audioSettings);
-            if (now - lastReflexAlertAtRef.current >= 2000) {
+            // NO camera buzzer/warning sound — use silent haptic + clear Jarvis STOP voice alert without cutting Jarvis off!
+            audioEngine.triggerHaptic([110, 45, 110], audioSettings.hapticFeedback);
+            const jarvisBusy = geminiLiveJarvis.isSpeaking();
+            if ((!jarvisBusy && now - lastReflexAlertAtRef.current >= 2200) || now - lastReflexAlertAtRef.current >= 3600) {
               lastReflexAlertAtRef.current = now;
-              speakMessage(reflex.shortWarning, {
+              const stopAlert = reflex.shortWarning.toLowerCase().includes('stop')
+                ? reflex.shortWarning
+                : `Sir, stop, ${reflex.shortWarning}`;
+              speakMessage(stopAlert, {
                 urgent: true,
                 forceLiveSpeak: true,
                 cameraInstruction: true,
@@ -2511,9 +2515,16 @@ export default function App() {
                 urgency: 'danger',
               });
             }
-          } else if (reflex.isImmediateDanger && now - lastReflexAlertAtRef.current >= 2200) {
+          } else if (
+            reflex.isImmediateDanger &&
+            !geminiLiveJarvis.isSpeaking() &&
+            now - lastReflexAlertAtRef.current >= 2800
+          ) {
             lastReflexAlertAtRef.current = now;
-            speakMessage(reflex.shortWarning, {
+            const dangerAlert = reflex.shortWarning.toLowerCase().includes('stop')
+              ? reflex.shortWarning
+              : `Sir, stop, ${reflex.shortWarning}`;
+            speakMessage(dangerAlert, {
               urgent: true,
               forceLiveSpeak: true,
               cameraInstruction: true,
